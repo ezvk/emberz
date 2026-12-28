@@ -1505,6 +1505,8 @@ struct GlimmerRunner {
     // Prefill prompt[pi .. end), leave the last row's logits in d_logits_m[0] and return its greedy token.
     // Everything but the last 2 tokens runs in kWideM-row INT8 chunks; those 2 run in FP16. With DFlash2, the chunks that
     // reach into its 2048-token window also fill the drafter's K/V rings.
+    // Returns -1 when `cancelled` is true at one of these snapshots: what was read so far is not lost.
+    std::function<bool()> cancelled = [] { return false; };
     int32_t prefill_prompt_exact(const std::vector<int32_t>& prompt, size_t pi, size_t img_cursor = 0) {
         std::vector<int32_t> exec_prompt(prompt.begin(), prompt.end());
         if (img_embs_rows > 0) {
@@ -1520,12 +1522,12 @@ struct GlimmerRunner {
 
         // A later prompt may leave this one anywhere: a long prefill saves snapshots on its way
         size_t next_save = pi + kSaveStep;
-        auto save_shared = [&]() {
-            if (pi != shared_at && (pi < next_save || pi + kSaveStep / 2 > bulk_end)) return;
+        auto save_shared = [&]() { // false: stop here
+            if (pi != shared_at && (pi < next_save || pi + kSaveStep / 2 > bulk_end)) return true;
             save_snapshot(std::vector<int32_t>(prompt.begin(), prompt.begin() + pi), false);
             next_save = pi + kSaveStep;
+            return !cancelled();
         };
-
         // Two chunks at a time while the global KV is all in VRAM: a cold pass has one staging buffer
         while (mlp_share > 0 && pi + 2 * kWideM <= bulk_end && pos + 2 * kWideM <= kv.dev_ctx) {
             for (int i = 0; i < 2; ++i) {
@@ -1537,7 +1539,7 @@ struct GlimmerRunner {
             launch_part(use_df && pi > df_warm_start ? ex_pair_tap : ex_pair, pos, 2 * kWideM);
             pos += 2 * kWideM;
             gl_set_pass_kernel<<<1, 1, 0, stream>>>(d_pos, pos, d_valid, kWideM);
-            save_shared();
+            if (!save_shared()) return -1;
         }
 
         while (pi < bulk_end) {
@@ -1547,7 +1549,7 @@ struct GlimmerRunner {
             launch_pass(use_df && pi + n > df_warm_start ? ex_wide_tap : ex_wide, pos, n, &exec_prompt[pi]);
             pi += n;
             pos += n;
-            save_shared();
+            if (!save_shared()) return -1;
         }
 
         // Save prefill prefix snapshot right before the final tokens if the prompt is long enough
@@ -2158,6 +2160,7 @@ int main(int argc, char** argv) {
     std::fflush(stdout);
 
     ember::worker::CommandReader commands;
+    runner.cancelled = [&] { return commands.cancelled(); };
     std::string line;
     while (commands.next(line)) {
         std::istringstream iss(line);
@@ -2343,6 +2346,11 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
 
             int32_t next_tok = runner.prefill_prompt_exact(prompt, pi, img_cursor);
+            if (next_tok < 0) {
+                std::printf("DONE 0 0.0\n");
+                std::fflush(stdout);
+                continue;
+            }
 
             if (g.penalties()) {
                 cudaMemsetAsync(runner.d_last, 0xff, (size_t)ember::glimmer::kVocab * sizeof(int), runner.stream);

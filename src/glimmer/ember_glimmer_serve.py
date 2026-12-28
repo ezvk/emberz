@@ -934,9 +934,32 @@ class GlimmerWorkerBridge:
             rec = MONITOR.current or {}
             rec["state"] = "reading"
             t_first = None
+            first, gone = threading.Event(), threading.Event()
+
+            def watch():  # until the first token: reading a long prompt takes a minute, and prints nothing
+                while not first.wait(0.5):
+                    if client_gone():
+                        gone.set()
+                        try:
+                            self.proc.stdin.write("CANCEL\n")
+                            self.proc.stdin.flush()
+                        except OSError:
+                            pass
+                        return
+
+            watcher = threading.Thread(target=watch, daemon=True)
+            if client_gone is not None:
+                watcher.start()
             try:
                 for line in self.proc.stdout:
                     line = line.strip()
+                    if line.startswith(("T ", "DONE")) and not first.is_set():
+                        first.set()
+                        if client_gone is not None:
+                            watcher.join()
+                        if gone.is_set():
+                            done_seen = line.startswith("DONE")
+                            raise ConnectionAbortedError("client disconnected")
                     if line.startswith("T "):
                         if client_gone is not None and client_gone():
                             raise ConnectionAbortedError("client disconnected")
@@ -970,6 +993,7 @@ class GlimmerWorkerBridge:
                         print(f"[GEN] {parts[1]} tokens @ {tps:.1f} tok/s (prompt={n_prompt}) {extra}", flush=True)
                         break
             finally:
+                first.set()
                 if t_first is not None:
                     rec["write_s"] = rec.get("write_s", 0.0) + time.time() - t_first
                 if not done_seen:
@@ -981,6 +1005,8 @@ class GlimmerWorkerBridge:
                     for line in self.proc.stdout:
                         if line.strip().startswith("DONE"):
                             break
+            if not done_seen:
+                raise RuntimeError("glimmer_worker stopped in the middle of a reply")
 
 
 # -----------------------------------------------------------------------------
@@ -1227,6 +1253,9 @@ def make_handler(tok: GlimmerBpeTokenizer, worker: GlimmerWorkerBridge, model_id
 
             with MONITOR.request(effort=str(reasoning_effort), tools=len(tools or []), images=0) as rec, worker.req_lock:
                 MONITOR.current = rec
+                if self._client_gone():  # it gave up while others were served
+                    rec["finish"] = "client_gone"
+                    return
                 rec["state"] = "preparing"
                 worker.clear_images()
                 n_imgs = 0
@@ -1338,23 +1367,28 @@ def make_handler(tok: GlimmerBpeTokenizer, worker: GlimmerWorkerBridge, model_id
                 else:
                     content_parts, think_parts, tool_calls = [], [], []
                     n_comp = 0
-                    for (kind, payload), n_comp in guarded_glimmer_stream(
-                        worker, tok, prompt_ids, max_tokens, tools,
-                        temperature, top_p, top_k, rep_pen, pres_pen, self._client_gone,
-                    ):
-                        if kind == "end":
-                            break
-                        rec["state"] = "thinking" if kind == "reasoning" else "writing"
-                        if kind == "reasoning":
-                            think_parts.append(payload)
-                        elif kind == "content":
-                            content_parts.append(payload)
-                        else:
-                            tool_calls.append({
-                                "id": f"call_{uuid.uuid4().hex[:10]}",
-                                "type": "function",
-                                "function": payload,
-                            })
+                    try:
+                        for (kind, payload), n_comp in guarded_glimmer_stream(
+                            worker, tok, prompt_ids, max_tokens, tools,
+                            temperature, top_p, top_k, rep_pen, pres_pen, self._client_gone,
+                        ):
+                            if kind == "end":
+                                break
+                            rec["state"] = "thinking" if kind == "reasoning" else "writing"
+                            if kind == "reasoning":
+                                think_parts.append(payload)
+                            elif kind == "content":
+                                content_parts.append(payload)
+                            else:
+                                tool_calls.append({
+                                    "id": f"call_{uuid.uuid4().hex[:10]}",
+                                    "type": "function",
+                                    "function": payload,
+                                })
+                    except RuntimeError as e:
+                        rec["error"] = str(e)
+                        self._send_json(500, {"error": {"message": str(e), "type": "server_error"}})
+                        return
 
                     msg: dict = {"role": "assistant", "content": "".join(content_parts) or None}
                     if think_parts:
