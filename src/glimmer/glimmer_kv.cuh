@@ -140,19 +140,25 @@ struct GlimmerHybridKv {
         vram_bytes = 0;
     }
 
-    // Copy positions [0, n) of global layers [lo, hi) between the cache and one packed host block of n * kFullBytes * 13 bytes
-    void copy_full(void* host_block, int n, bool save, cudaStream_t st, int lo = 0, int hi = kFullLayers) const {
+    // Snapshots keep the global layers in host blocks of kPage positions: [13, kPage, ...], laid out like `side` says
+    static constexpr int    kPage      = 4096;
+    static constexpr size_t kPageBytes = (size_t)kFullLayers * kPage * kFullBytes;
+
+    // Copy positions [first, end) of global layers [lo, hi) between the cache and the page that starts at `first`
+    void copy_page(void* page, int first, int end, bool save, cudaStream_t st, int lo = 0, int hi = kFullLayers) const {
+        const int mid = std::clamp(dev_ctx, first, end); // [first, mid) is in VRAM, [mid, end) in host RAM
         for (int l = lo; l < hi; ++l) {
             const GlFullKv kv = full(l);
-            const GlFullKv::Side snap = side(host_block, n, 0, l), cold = side(h_full, max_seq - dev_ctx, dev_ctx, l);
-            const int nd = std::min(n, dev_ctx);
+            const GlFullKv::Side snap = side(page, kPage, first, l), cold = side(h_full, max_seq - dev_ctx, dev_ctx, l);
             auto part = [&](auto* c_dev, auto* c_host, auto* s, size_t per) {
-                const size_t b = sizeof(*s) * per;
-                if (save) cudaMemcpyAsync(s, c_dev, b * nd, cudaMemcpyDeviceToHost, st);
-                else      cudaMemcpyAsync(c_dev, s, b * nd, cudaMemcpyHostToDevice, st);
-                if (n > nd) { // the stream is idle here: see save_snapshot / try_restore_prefix
-                    if (save) std::memcpy(s + per * nd, c_host + per * nd, b * (n - nd));
-                    else      std::memcpy(c_host + per * nd, s + per * nd, b * (n - nd));
+                const size_t b = sizeof(*s) * per, at = per * first, at_host = per * mid;
+                if (mid > first) {
+                    if (save) cudaMemcpyAsync(s + at, c_dev + at, b * (mid - first), cudaMemcpyDeviceToHost, st);
+                    else      cudaMemcpyAsync(c_dev + at, s + at, b * (mid - first), cudaMemcpyHostToDevice, st);
+                }
+                if (end > mid) { // the stream is idle here: see save_snapshot / try_restore_prefix
+                    if (save) std::memcpy(s + at_host, c_host + at_host, b * (end - mid));
+                    else      std::memcpy(c_host + at_host, s + at_host, b * (end - mid));
                 }
             };
             part(kv.vram.kq, cold.kq, snap.kq, kQWords); part(kv.vram.vq, cold.vq, snap.vq, kQWords);

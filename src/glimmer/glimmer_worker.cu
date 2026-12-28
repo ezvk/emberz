@@ -359,6 +359,7 @@ struct GlimmerRunner {
 
     // Host-RAM prefix snapshot for instant Turn 2+ restore
     PrefixCache prefixes;
+    std::vector<KvPage> resident; // the global K/V in front of `pos` that is known to equal these full pages: no need to copy it
     size_t shared_at = 0; // the next prefill also saves a snapshot there (0 = no): where the prompt leaves an earlier one
 
     void clear_images() {
@@ -1402,6 +1403,7 @@ struct GlimmerRunner {
     // -------------------------------------------------------------------------
     void reset() {
         pos = 0;
+        resident.clear();
         round_queued = false;
         cudaMemcpyAsync(d_pos, &pos, sizeof(int), cudaMemcpyHostToDevice, stream);
         set_linear_tree();
@@ -1423,14 +1425,19 @@ struct GlimmerRunner {
         const size_t swa_n = (size_t)kSwaLayers * kSwaRing * kKvHeads * kHeadDim;
         snap.swa_k.resize(swa_n * sizeof(half));
         snap.swa_v.resize(swa_n * sizeof(half));
-        snap.full.resize((size_t)kFullLayers * GlimmerHybridKv::kFullBytes * pos);
+        const int kPage = GlimmerHybridKv::kPage;
+        const size_t same = resident.size();
+        snap.full = resident;
+        while (snap.full.size() * kPage < (size_t)pos) snap.full.push_back(std::make_shared_for_overwrite<uint8_t[]>(GlimmerHybridKv::kPageBytes));
         each_device([&]() { // every GPU has room for all layers, but only its own are valid
             const size_t at = swa_n / kSwaLayers * (in_front ? 0 : front_swa), n = swa_n / kSwaLayers * (in_front ? front_swa : kSwaLayers - front_swa);
             cudaMemcpy(reinterpret_cast<half*>(snap.swa_k.data()) + at, kv.d_swa_k + at, n * sizeof(half), cudaMemcpyDeviceToHost);
             cudaMemcpy(reinterpret_cast<half*>(snap.swa_v.data()) + at, kv.d_swa_v + at, n * sizeof(half), cudaMemcpyDeviceToHost);
-            kv.copy_full(snap.full.data(), pos, true, stream, first_full(), in_front ? front_full : kFullLayers);
+            for (size_t k = same; k < snap.full.size(); ++k)
+                kv.copy_page(snap.full[k].get(), (int)k * kPage, std::min(pos, (int)(k + 1) * kPage), true, stream, first_full(), in_front ? front_full : kFullLayers);
             cudaStreamSynchronize(stream);
         });
+        resident.assign(snap.full.begin(), snap.full.begin() + pos / kPage);
         if (use_df && with_df) {
             snap.df_kv.resize(kDfLayers * kDfKvBytes);
             for (int i = 0; i < kDfLayers; ++i)
@@ -1460,17 +1467,22 @@ struct GlimmerRunner {
         if (!best || best_len < 32) return 0;
         for (size_t k = 0; k < best->img_hashes.size(); ++k) img_rows_done += pending_img_ntoks[k];
 
-        each_device([&]() { cudaStreamSynchronize(stream); }); // copy_full writes mapped host memory directly
+        each_device([&]() { cudaStreamSynchronize(stream); }); // copy_page writes mapped host memory directly
         pos = best->pos - (int)(best->tokens.size() - best_len);
         round_queued = false;
         cudaMemcpyAsync(d_pos, &pos, sizeof(int), cudaMemcpyHostToDevice, stream);
 
         const size_t swa_n = (size_t)kSwaLayers * kSwaRing * kKvHeads * kHeadDim;
+        const int    kPage = GlimmerHybridKv::kPage;
         each_device([&]() {
             cudaMemcpyAsync(kv.d_swa_k, best->swa_k.data(), swa_n * sizeof(half), cudaMemcpyHostToDevice, stream);
             cudaMemcpyAsync(kv.d_swa_v, best->swa_v.data(), swa_n * sizeof(half), cudaMemcpyHostToDevice, stream);
-            kv.copy_full(best->full.data(), best->pos, false, stream, first_full(), in_front ? front_full : kFullLayers);
+            for (size_t k = 0; k < best->full.size(); ++k) {
+                if (k < resident.size() && resident[k] == best->full[k]) continue;
+                kv.copy_page(best->full[k].get(), (int)k * kPage, std::min(best->pos, (int)(k + 1) * kPage), false, stream, first_full(), in_front ? front_full : kFullLayers);
+            }
         });
+        resident.assign(best->full.begin(), best->full.begin() + pos / kPage); // positions from `pos` on are written again
         if (use_df && best->df_kv.empty()) df.set_min_pos(std::max(pos, (int)prompt.size() - (int)kDfWindow), stream);
         else if (use_df) {
             for (int i = 0; i < kDfLayers; ++i)

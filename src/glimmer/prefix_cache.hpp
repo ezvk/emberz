@@ -21,13 +21,16 @@ struct HostBlock {
     uint8_t* data() const { return p.get(); }
 };
 
+// Global K/V of some consecutive positions. Never changed once saved: snapshots that grew out of each other share it.
+using KvPage = std::shared_ptr<uint8_t[]>;
+
 struct PrefixSnapshot {
     std::vector<int32_t>     tokens;
     std::vector<std::string> img_hashes;
     int                      pos = 0;
     int64_t                  used = 0;       // last request that started with these tokens
     HostBlock                swa_k, swa_v;
-    HostBlock                full;           // see GlimmerHybridKv::copy_full
+    std::vector<KvPage>      full;           // see GlimmerHybridKv::copy_page
     std::vector<uint8_t>     df_kv;          // empty = the drafter starts over
     int                      df_min_pos = 0;
 };
