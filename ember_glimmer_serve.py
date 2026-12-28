@@ -1384,13 +1384,9 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 def _default_worker() -> str:
     here = os.path.dirname(os.path.abspath(__file__))
-    for cand in (
-        os.path.join(here, "glimmer_worker.exe"),
-        os.path.join(here, "build", "glimmer_worker.exe"),
-    ):
-        if os.path.exists(cand):
-            return cand
-    return os.path.join(here, "build", "glimmer_worker.exe")
+    name = "glimmer_worker.exe" if os.name == "nt" else "glimmer_worker"
+    paths = [os.path.join(here, *d, name) for d in ((), ("build",), ("src", "glimmer", "build"))]
+    return next((p for p in paths if os.path.exists(p)), paths[1])
 
 
 def main():
