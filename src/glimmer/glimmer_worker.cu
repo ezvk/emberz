@@ -20,6 +20,7 @@
 #include "../worker/command_reader.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -237,6 +238,7 @@ struct GlimmerRunner {
     Pass ex_ver[kNumVer];   // kVerWidths
     Pass ex_wide;           // kWideM rows
     Pass ex_wide_tap;       // kWideM rows + DFlash2 context K/V
+    Pass ex_pair, ex_pair_tap; // shared MLP: 2 * kWideM rows
     cudaStream_t cold_stream = nullptr;  // only used to record the parallel branch of kCold graphs
     cudaEvent_t  ev_stage_free = nullptr, ev_stage_full = nullptr;
     Range        range = kMixed;         // of the graph being recorded; kMixed is always right outside of graphs
@@ -298,6 +300,47 @@ struct GlimmerRunner {
         cudaEvent_t in = nullptr, out = nullptr, read = nullptr;
     } hops[2];
     int hop_i = 0;
+
+    // Two GPUs, shared MLP (EMBER_MLP_SHARE=n, EMBER_FRONT_DEVICE=1): this GPU runs everything but the last n / 39 of the channels
+    // of every MLP, which a helper GPU computes at the same time. It gets the rotated inputs of gate and up and returns its
+    // partial of down, both through mapped host memory. One graph holds the work of both.
+    int mlp_share = 0, helper_cols = 0, own_cols = kI; // channels of each GPU
+    struct Helper {
+        cudaStream_t stream = nullptr;
+        cudaStream_t copy = nullptr;                 // DMA next to the kernels of `stream`
+        cudaEvent_t  part_in[kHopParts] = {};
+        int          sm_count = 0;
+        struct Mlp { Exl3Linear gate, up, down; } L[kLayers];
+        float  *part = nullptr;            // [max of all stages] raw partials
+        void   *x_down = nullptr;          // rotated input of down
+        float  *xs_down = nullptr;         // its INT8 scale table
+    } hp;
+    // Everything a prefill chunk on its way through the layers owns. With a shared MLP two chunks run in one graph, the second
+    // one layer behind the first: each GPU works on one while the other GPU has the other. swap_chunk() exchanges them.
+    struct Chunk {
+        float  *d_overlay = nullptr, *d_h_m = nullptr, *d_xs_wide = nullptr, *d_taps_m = nullptr;
+        int8_t *d_xq_wide = nullptr;
+        int32_t *d_toks = nullptr, *d_pos = nullptr;
+        int    *d_valid = nullptr;
+        struct Link { // to the helper and back
+            cudaEvent_t sent = nullptr, done = nullptr; // recorded on this GPU / on the helper
+            void   *x = nullptr;                        // on the helper: rotated inputs of gate and up
+            float  *xs = nullptr;                       // their INT8 scale tables
+            int    *valid = nullptr;
+            uint4  *h_x = nullptr, *h_xs = nullptr;     // mapped host memory
+            int    *h_valid = nullptr;
+            half   *h_part = nullptr;
+            float  *h_scale = nullptr;
+        } link;
+    } second;
+    Chunk::Link ln;
+    void swap_chunk() {
+        std::swap(d_overlay, second.d_overlay); std::swap(d_h_m, second.d_h_m);
+        std::swap(d_xs_wide, second.d_xs_wide); std::swap(d_taps_m, second.d_taps_m);
+        std::swap(d_xq_wide, second.d_xq_wide); std::swap(d_toks, second.d_toks);
+        std::swap(d_pos, second.d_pos);         std::swap(d_valid, second.d_valid);
+        std::swap(ln, second.link);
+    }
 
     std::mt19937 rng{std::random_device{}()};
     bool         fixed_seed = false;
@@ -479,7 +522,20 @@ struct GlimmerRunner {
                 return false;
             }
         } else front_layers = 0;
-        if (!load_glimmer_exl3_model(model_dir, model, front_layers, front_dev)) return false;
+        if (const char* ms = std::getenv("EMBER_MLP_SHARE")) mlp_share = std::atoi(ms);
+        if (mlp_share > 0) {
+            const char* fd = std::getenv("EMBER_FRONT_DEVICE");
+            front_dev = fd ? std::atoi(fd) : 1;
+            int n_dev = 0;
+            cudaGetDeviceCount(&n_dev);
+            if (mlp_share > 38 || front_layers > 0 || front_dev < 0 || front_dev >= n_dev || front_dev == main_dev) {
+                std::fprintf(stderr, "[GLIMMER] EMBER_MLP_SHARE must be 1..38, without EMBER_FRONT_LAYERS, and EMBER_FRONT_DEVICE another of the %d visible GPUs\n", n_dev);
+                return false;
+            }
+            helper_cols = mlp_share * kQSeg;
+            own_cols    = kI - helper_cols;
+        } else mlp_share = 0;
+        if (!load_glimmer_exl3_model(model_dir, model, front_layers, front_dev, mlp_share)) return false;
         cudaStreamCreate(&stream);
         cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, main_dev);
 
@@ -509,6 +565,7 @@ struct GlimmerRunner {
                 !bind_exl3(L[l].mlp_gate,  p + "mlp.gate_proj") ||
                 !bind_exl3(L[l].mlp_up,    p + "mlp.up_proj") ||
                 !bind_exl3(L[l].mlp_down,  p + "mlp.down_proj")) return false;
+            L[l].mlp_down.shared = mlp_share > 0;
         }
         const auto* fn = model.get("model.language_model.norm.weight");
         if (!fn) { std::fprintf(stderr, "[GLIMMER] Missing model.language_model.norm.weight\n"); return false; }
@@ -544,7 +601,9 @@ struct GlimmerRunner {
             }
         }
         if (!df_path.empty()) {
+            const auto before = free_per_gpu();
             use_df = df.load(df_path);
+            count_memory(mem_drafter, before);
         }
 
         // Allocate scratch buffers
@@ -600,7 +659,9 @@ struct GlimmerRunner {
                 want = (free_b > kVramReserve + kv_need + (200ull << 20)) ? 1 : 0;
                 if (want == 1 && df_lm_rescore <= 0) df_lm_rescore = 24;
             }
+            const auto before = free_per_gpu();
             if (want == 1 || want == 2 || want == 3) build_draft_lmq(df_lmq, lm_head, kH, lm_head_n, want, stream);
+            count_memory(mem_drafter, before);
         }
 
         if (front_layers > 0 && !init_front()) {
@@ -608,11 +669,18 @@ struct GlimmerRunner {
             return false;
         }
 
+        if (mlp_share > 0 && !init_helper()) {
+            std::fprintf(stderr, "[GLIMMER] Allocation on the helper GPU failed\n");
+            return false;
+        }
+
         // The KV cache comes last and takes what is left
+        const auto before_kv = free_per_gpu();
         if (!kv.init(max_seq, kVramReserve)) {
             std::fprintf(stderr, "[GLIMMER] KV allocation failed\n");
             return false;
         }
+        count_memory(mem_kv, before_kv);
 
         capture_graphs();
 
@@ -624,6 +692,108 @@ struct GlimmerRunner {
                      use_df ? "ON" : "OFF", df_lmq.bits > 0 ? df_lmq.bits : 6, df_lmq.bits > 0 ? df_lm_rescore : 0,
                      fb / (double)(1ULL << 30), tb / (double)(1ULL << 30));
         return true;
+    }
+
+    // What fills the VRAM of each GPU, for the web console
+    using PerGpu = std::array<size_t, 2>; // this GPU, the front or helper GPU
+    PerGpu mem_drafter = {}, mem_kv = {};
+    PerGpu free_per_gpu() {
+        PerGpu out = {};
+        size_t total = 0;
+        cudaMemGetInfo(&out[0], &total);
+        if (front_layers > 0 || mlp_share > 0) {
+            cudaSetDevice(front_dev);
+            cudaMemGetInfo(&out[1], &total);
+            cudaSetDevice(main_dev);
+        }
+        return out;
+    }
+    void count_memory(PerGpu& sum, const PerGpu& before) {
+        const PerGpu now = free_per_gpu();
+        for (int i = 0; i < 2; ++i) sum[i] += before[i] > now[i] ? before[i] - now[i] : 0;
+    }
+    // One line of JSON: bytes per layer of attention (with the norms) and MLP, then the rest
+    void print_memory_map() {
+        std::string out = "MEM [";
+        for (int side = 0; side < 2; ++side) {
+            const uint8_t* arena = static_cast<const uint8_t*>(side ? model.front_arena : model.vram_arena);
+            const size_t arena_bytes = side ? model.front_arena_bytes : model.vram_arena_bytes;
+            const int dev = side ? front_dev : main_dev;
+            if (!arena) continue;
+            size_t attn[kLayers] = {}, mlp[kLayers] = {}, other = 0;
+            for (const auto& [name, t] : model.tensors) {
+                const uint8_t* p = static_cast<const uint8_t*>(t.ptr);
+                if (p < arena || p >= arena + arena_bytes) continue;
+                const size_t at = name.find(".layers.");
+                if (at == std::string::npos) other += t.bytes;
+                else (name.find(".mlp.") != std::string::npos ? mlp : attn)[std::atoi(name.c_str() + at + 8)] += t.bytes;
+            }
+            char bus[32] = "";
+            cudaDeviceGetPCIBusId(bus, sizeof bus, dev);
+            const auto list = [&](const size_t* v) {
+                std::string l;
+                for (int i = 0; i < kLayers; ++i) l += (i ? "," : "") + std::to_string(v[i]);
+                return "[" + l + "]";
+            };
+            out += std::string(side ? "," : "") + "{\"bus\":\"" + bus + "\",\"attention\":" + list(attn) + ",\"mlp\":" + list(mlp) +
+                   ",\"head\":" + std::to_string(other) + ",\"drafter\":" + std::to_string(mem_drafter[side]) + ",\"kv\":" + std::to_string(mem_kv[side]) + "}";
+        }
+        std::printf("%s]\n", out.c_str());
+    }
+
+    bool init_helper() {
+        for (int l = 0; l < kLayers; ++l) {
+            const std::string p = "model.language_model.layers." + std::to_string(l) + ".mlp.";
+            auto bind = [&](Exl3Linear& dst, const std::string& n, const char* rot) {
+                const auto *tr = model.get(p + n + ".trellis@helper"), *r = model.get(p + n + rot);
+                if (!tr || !r) return false;
+                dst.trellis = static_cast<const uint32_t*>(tr->ptr);
+                (rot[2] == 'u' ? dst.suh : dst.svh) = static_cast<const half*>(r->ptr);
+                dst.w16 = (int)tr->shape.back();
+                return true;
+            };
+            if (!bind(hp.L[l].gate, "gate_proj", ".svh@helper") || !bind(hp.L[l].up, "up_proj", ".svh@helper") ||
+                !bind(hp.L[l].down, "down_proj", ".suh@helper")) return false;
+        }
+        const unsigned mapped = cudaHostAllocMapped | cudaHostAllocPortable;
+        bool ok = true;
+        cudaDeviceGetAttribute(&hp.sm_count, cudaDevAttrMultiProcessorCount, front_dev);
+        for (Chunk::Link* k : {&ln, &second.link}) {
+            ok = ok && cudaHostAlloc(&k->h_x, (size_t)2 * kWideM * kH, mapped) == cudaSuccess && // INT8 rows or kMaxVer FP16 rows
+                 cudaHostAlloc(&k->h_xs, (size_t)2 * kXs13 * kWideM * sizeof(float), mapped) == cudaSuccess &&
+                 cudaHostAlloc(&k->h_valid, sizeof(int), mapped) == cudaSuccess &&
+                 cudaHostAlloc(&k->h_part, (size_t)kWideM * kH * sizeof(half), mapped) == cudaSuccess &&
+                 cudaHostAlloc(&k->h_scale, kWideM * sizeof(float), mapped) == cudaSuccess;
+            cudaEventCreateWithFlags(&k->sent, cudaEventDisableTiming);
+        }
+        ok = ok &&
+            dev_alloc(second.d_overlay, std::max((size_t)kWideM * kI, use_df ? GlimmerDFlash2::kWideCtxFloats : 0)) &&
+            dev_alloc(second.d_h_m,     (size_t)kWideM * kH) &&
+            dev_alloc(second.d_xs_wide, (size_t)kWideM * kXsRows) &&
+            dev_alloc(second.d_xq_wide, (size_t)kWideM * kI) &&
+            dev_alloc(second.d_toks,    kWideM) &&
+            dev_alloc(second.d_pos,     1) &&
+            dev_alloc(second.d_valid,   1) &&
+            (!use_df || dev_alloc(second.d_taps_m, (size_t)kWideM * kDfH));
+        cudaSetDevice(front_dev);
+        cudaStreamCreate(&hp.stream);
+        cudaStreamCreate(&hp.copy);
+        for (cudaEvent_t& e : hp.part_in) cudaEventCreateWithFlags(&e, cudaEventDisableTiming);
+        for (Chunk::Link* k : {&ln, &second.link}) {
+            cudaEventCreateWithFlags(&k->done, cudaEventDisableTiming);
+            ok = ok &&
+                dev_alloc(reinterpret_cast<uint8_t*&>(k->x), (size_t)2 * kWideM * kH) &&
+                dev_alloc(k->xs, (size_t)2 * kXs13 * kWideM) &&
+                dev_alloc(k->valid, 1);
+        }
+        const size_t part = std::max({(size_t)kMaxVer * kHopParts * 2 * helper_cols, (size_t)kMaxVer * kMaxSplit * kH,
+                                      (size_t)kWideM * helper_cols, (size_t)kWideSplitDown * kWideM * kH});
+        ok = ok &&
+            dev_alloc(hp.part, part) &&
+            dev_alloc(reinterpret_cast<uint8_t*&>(hp.x_down), (size_t)kWideM * helper_cols) &&
+            dev_alloc(hp.xs_down, (size_t)(2 * mlp_share + 1) * kWideM);
+        cudaSetDevice(main_dev);
+        return ok;
     }
 
     bool init_front() {
@@ -663,7 +833,7 @@ struct GlimmerRunner {
     // -------------------------------------------------------------------------
     int split_attn() const { return gl_pick_split(2 * kQDim + 2 * kKvDim, sm_count); }
     int split_sub()  const { return gl_pick_split(kH, sm_count); }
-    int split_gu()   const { return split_gu_override > 0 ? split_gu_override : gl_pick_split(2 * kI, sm_count, 2); }
+    int split_gu()   const { return split_gu_override > 0 ? split_gu_override : gl_pick_split(2 * own_cols, sm_count, 2); }
 
     template <int M> half* xrot_slot(int i) const { return d_xrot_h + (size_t)i * M * kH; }
 
@@ -682,6 +852,7 @@ struct GlimmerRunner {
         for (int i = 0; i < N_ROT; ++i) { a.suh[i] = next[i]->suh; a.rot[i] = xrot_slot<M>(i); }
         if (sub) {
             a.part = d_part; a.svh = sub->svh; a.post_w = post_w; a.split = split_sub();
+            if (sub->shared) a.remote = helper_part();
             gl_residual_step_kernel<N_ROT, true><<<M, kResThreads, 0, stream>>>(a);
         } else {
             gl_residual_step_kernel<N_ROT, false><<<M, kResThreads, 0, stream>>>(a);
@@ -787,16 +958,103 @@ struct GlimmerRunner {
     void step_gate_up(const LayerPtrs& ly) {
         const int sp = split_gu();
         GlExl3Batch<> b;
-        b.add(ly.mlp_gate, xrot_slot<M>(0), d_part,                       kH, kI, sp);
-        b.add(ly.mlp_up,   xrot_slot<M>(1), d_part + (size_t)sp * M * kI, kH, kI, sp);
+        b.add(ly.mlp_gate, xrot_slot<M>(0), d_part,                             kH, own_cols, sp);
+        b.add(ly.mlp_up,   xrot_slot<M>(1), d_part + (size_t)sp * M * own_cols, kH, own_cols, sp);
         launch_gl_exl3_batch<M>(stream, b);
     }
 
     template <int M>
     void step_swiglu(const LayerPtrs& ly) {
         const int sp = split_gu();
-        gl_swiglu_part_rot_kernel<<<dim3(kI / 128, M), 32, 0, stream>>>(
-            d_part, d_part + (size_t)sp * M * kI, ly.mlp_gate.svh, ly.mlp_up.svh, ly.mlp_down.suh, d_xrot_h, sp, M);
+        gl_swiglu_part_rot_kernel<<<dim3(own_cols / 128, M), 32, 0, stream>>>(
+            d_part, d_part + (size_t)sp * M * own_cols, ly.mlp_gate.svh, ly.mlp_up.svh, ly.mlp_down.suh, d_xrot_h, sp, M, own_cols);
+    }
+
+    // Shared MLP, right after the residual step that wrote the inputs of gate and up: queue the helper's part. The next
+    // residual step adds it.
+    template <int M>
+    void helper_mlp(int l) {
+        if (mlp_share <= 0) return;
+        constexpr int K = kH / kHopParts;
+        constexpr size_t bytes = (size_t)2 * M * K * sizeof(half);
+        gl_hop_send_kernel<<<64, 256, 0, stream>>>(reinterpret_cast<const uint4*>(d_xrot_h), ln.h_x, M);
+        cudaEventRecord(ln.sent, stream);
+
+        cudaSetDevice(front_dev);
+        cudaStreamWaitEvent(hp.copy, ln.sent, 0);
+        for (int q = 0; q < kHopParts; ++q) {
+            cudaMemcpyAsync(static_cast<char*>(ln.x) + q * bytes, reinterpret_cast<const char*>(ln.h_x) + q * bytes, bytes, cudaMemcpyHostToDevice, hp.copy);
+            cudaEventRecord(hp.part_in[q], hp.copy);
+        }
+        const Helper::Mlp& w = hp.L[l];
+        const int sd = gl_pick_split(kH, hp.sm_count);
+        half* x_down = static_cast<half*>(hp.x_down);
+        const size_t n = (size_t)M * helper_cols; // partials [gate / up][part of K][M, helper_cols]
+        for (int q = 0; q < kHopParts; ++q) {
+            const half* x = reinterpret_cast<const half*>(static_cast<const char*>(ln.x) + q * bytes);
+            auto rows_of = [&](Exl3Linear e) { e.trellis += (size_t)q * (K / 16) * (helper_cols / 16) * (e.w16 / 2); return e; };
+            GlExl3Batch<> b;
+            b.add(rows_of(w.gate), x,                 hp.part + q * n,               K, helper_cols, 1);
+            b.add(rows_of(w.up),   x + (size_t)M * K, hp.part + (kHopParts + q) * n, K, helper_cols, 1);
+            cudaStreamWaitEvent(hp.stream, hp.part_in[q], 0);
+            launch_gl_exl3_batch<M>(hp.stream, b);
+        }
+        gl_swiglu_part_rot_kernel<<<dim3(helper_cols / 128, M), 32, 0, hp.stream>>>(
+            hp.part, hp.part + kHopParts * n, w.gate.svh, w.up.svh, w.down.suh, x_down, kHopParts, M, helper_cols);
+        GlExl3Batch<> d;
+        d.add(w.down, x_down, hp.part, helper_cols, kH, sd);
+        launch_gl_exl3_batch<M>(hp.stream, d);
+        gl_hop_part_kernel<<<M, kResThreads, 0, hp.stream>>>(hp.part, sd, M, ln.h_part, ln.h_scale, nullptr);
+        cudaEventRecord(ln.done, hp.stream);
+        cudaSetDevice(main_dev);
+    }
+    GlRemotePart helper_part() { // for the next kernel on `stream`
+        cudaStreamWaitEvent(stream, ln.done, 0);
+        return {ln.h_part, ln.h_scale};
+    }
+
+    void helper_wide_mlp(int l, bool full) { // full: all rows are valid
+        if (mlp_share <= 0) return;
+        constexpr int words = kH / 16, n_xs = 2 * kXs13 * kWideM / 4;
+        auto copy = [&](cudaStream_t st, const void* x, uint4* to, const void* xs, uint4* xs_to, const int* v, int* v_to) { // only valid rows
+            const uint4* from = static_cast<const uint4*>(x);
+            for (size_t i = 0; i < 2; ++i)
+                gl_hop_copy_kernel<<<64, 256, 0, st>>>(from + i * words * kWideM, to + i * words * kWideM, words, v, i ? nullptr : v_to);
+            gl_hop_copy_kernel<<<16, 256, 0, st>>>(static_cast<const uint4*>(xs), xs_to, n_xs, nullptr, nullptr);
+        };
+        copy(stream, d_xq_wide, ln.h_x, d_xs_wide, ln.h_xs, d_valid, ln.h_valid);
+        cudaEventRecord(ln.sent, stream);
+        cudaSetDevice(front_dev);
+        if (full) {
+            cudaStreamWaitEvent(hp.copy, ln.sent, 0);
+            cudaMemcpyAsync(ln.x,     ln.h_x,     (size_t)2 * kWideM * kH, cudaMemcpyHostToDevice, hp.copy);
+            cudaMemcpyAsync(ln.xs,    ln.h_xs,    (size_t)2 * kXs13 * kWideM * sizeof(float), cudaMemcpyHostToDevice, hp.copy);
+            cudaMemcpyAsync(ln.valid, ln.h_valid, sizeof(int), cudaMemcpyHostToDevice, hp.copy);
+            cudaEventRecord(hp.part_in[0], hp.copy);
+            cudaStreamWaitEvent(hp.stream, hp.part_in[0], 0);
+        } else {
+            cudaStreamWaitEvent(hp.stream, ln.sent, 0);
+            copy(hp.stream, ln.h_x, static_cast<uint4*>(ln.x), ln.h_xs, reinterpret_cast<uint4*>(ln.xs), ln.h_valid, ln.valid);
+        }
+        {
+            const Helper::Mlp& w = hp.L[l];
+            const int8_t* x = static_cast<const int8_t*>(ln.x);
+            int8_t* x_down = static_cast<int8_t*>(hp.x_down);
+            const float* xs_up = ln.xs + (size_t)kXs13 * kWideM;
+            half *gate = reinterpret_cast<half*>(hp.part), *up = gate + (size_t)kWideM * helper_cols;
+            GlWideBatch<> b, d;
+            b.valid_rows = d.valid_rows = ln.valid;
+            b.add(w.gate, x,                       ln.xs, gate, kH, helper_cols, 1, true);
+            b.add(w.up,   x + (size_t)kWideM * kH, xs_up, up,   kH, helper_cols, 1, true);
+            launch_gl_wide_batch(hp.stream, b);
+            gl_swiglu_rot_q8_kernel<<<kWideM, kResThreads, 0, hp.stream>>>(
+                gate, up, ln.xs + (size_t)26 * kWideM, xs_up + (size_t)26 * kWideM, w.gate.svh, w.up.svh, w.down.suh, x_down, hp.xs_down, ln.valid, mlp_share);
+            d.add(w.down, x_down, hp.xs_down, hp.part, helper_cols, kH, kWideSplitDown);
+            launch_gl_wide_batch(hp.stream, d);
+            gl_hop_part_kernel<<<kWideM, kResThreads, 0, hp.stream>>>(hp.part, kWideSplitDown, kWideM, ln.h_part, ln.h_scale, ln.valid);
+        }
+        cudaEventRecord(ln.done, hp.stream);
+        cudaSetDevice(main_dev);
     }
 
     template <int M, bool DO_HEAD, bool DO_TAPS>
@@ -820,9 +1078,10 @@ struct GlimmerRunner {
             step_gate_rot<M>(ly);
             step_sub<M>(ly.o, kQDim);
             step_residual<M, 2>(&ly.o, ly.post_attn, -1, ly.pre_ffn, true, {&ly.mlp_gate, &ly.mlp_up});
+            helper_mlp<M>(l);
             step_gate_up<M>(ly);
             step_swiglu<M>(ly);
-            step_sub<M>(ly.mlp_down, kI);
+            step_sub<M>(ly.mlp_down, own_cols);
             prev = &ly.mlp_down;
             prev_norm = ly.post_ffn;
         }
@@ -864,6 +1123,7 @@ struct GlimmerRunner {
         }
         if (sub) {
             a.part = d_overlay; a.svh = sub->svh; a.post_w = post_w; a.split = split;
+            if (sub->shared) a.remote = helper_part();
             gl_residual_step_kernel<N_ROT, true, true><<<kWideM, kResThreads, 0, stream>>>(a);
         } else {
             gl_residual_step_kernel<N_ROT, false, true><<<kWideM, kResThreads, 0, stream>>>(a);
@@ -905,25 +1165,45 @@ struct GlimmerRunner {
         half* part = reinterpret_cast<half*>(d_overlay);
         GlWideBatch<> b;
         b.valid_rows = d_valid;
-        b.add(ly.mlp_gate, d_xq_wide,                       wide_xs(0), part,                       kH, kI, 1, true);
-        b.add(ly.mlp_up,   d_xq_wide + (size_t)kWideM * kH, wide_xs(1), part + (size_t)kWideM * kI, kH, kI, 1, true);
+        b.add(ly.mlp_gate, d_xq_wide,                       wide_xs(0), part,                             kH, own_cols, 1, true);
+        b.add(ly.mlp_up,   d_xq_wide + (size_t)kWideM * kH, wide_xs(1), part + (size_t)kWideM * own_cols, kH, own_cols, 1, true);
         launch_gl_wide_batch(stream, b);
     }
     void wide_swiglu(const LayerPtrs& ly) {
         const half* part = reinterpret_cast<const half*>(d_overlay);
         gl_swiglu_rot_q8_kernel<<<kWideM, kResThreads, 0, stream>>>(
-            part, part + (size_t)kWideM * kI, wide_xs(0) + (size_t)26 * kWideM, wide_xs(1) + (size_t)26 * kWideM,
-            ly.mlp_gate.svh, ly.mlp_up.svh, ly.mlp_down.suh, d_xq_wide, wide_xs(2), d_valid);
+            part, part + (size_t)kWideM * own_cols, wide_xs(0) + (size_t)26 * kWideM, wide_xs(1) + (size_t)26 * kWideM,
+            ly.mlp_gate.svh, ly.mlp_up.svh, ly.mlp_down.suh, d_xq_wide, wide_xs(2), d_valid, own_cols / kQSeg);
     }
     void wide_down(const LayerPtrs& ly) {
         GlWideBatch<> b;
         b.valid_rows = d_valid;
-        b.add(ly.mlp_down, d_xq_wide, wide_xs(2), d_overlay, kI, kH, kWideSplitDown);
+        b.add(ly.mlp_down, d_xq_wide, wide_xs(2), d_overlay, own_cols, kH, kWideSplitDown);
         launch_gl_wide_batch(stream, b);
     }
 
     template <bool DO_TAPS>
     void record_wide_prefill() {
+        wide_begin<DO_TAPS>();
+        for (int l = first_layer(); l < end_layer(); ++l) wide_layer<DO_TAPS>(l, false);
+        wide_end<DO_TAPS>();
+    }
+    // Two full chunks, see Chunk
+    template <bool DO_TAPS>
+    void record_wide_pair() {
+        auto behind = [&](auto&& fn) { swap_chunk(); fn(); swap_chunk(); };
+        wide_begin<DO_TAPS>();
+        behind([&]() { wide_begin<DO_TAPS>(); });
+        for (int l = 0; l <= kLayers; ++l) {
+            if (l < kLayers) wide_layer<DO_TAPS>(l, true);
+            if (l > 0) behind([&]() { wide_layer<DO_TAPS>(l - 1, true); });
+        }
+        wide_end<DO_TAPS>();
+        behind([&]() { wide_end<DO_TAPS>(); });
+    }
+
+    template <bool DO_TAPS>
+    void wide_begin() {
         if (first_layer() == 0)
             gl_embed_norm_kernel<<<kWideM, 256, 0, stream>>>(static_cast<const uint16_t*>(model.d_embd_mapped), d_toks, d_h_m, d_valid, d_img_ptr);
         stage_layer(first_full());
@@ -932,35 +1212,37 @@ struct GlimmerRunner {
             if (!in_front) for (int s = 0; s < front_taps; ++s)
                 df.record_tap_wide(stream, d_overlay + (size_t)s * kWideM * kH, s, d_xq_wide, wide_xs(4), d_taps_m, d_valid);
         }
-        const Exl3Linear* prev = nullptr;
-        const uint16_t* prev_norm = nullptr;
-        for (int l = first_layer(); l < end_layer(); ++l) {
-            const LayerPtrs& ly = L[l];
-            wide_residual<4>(prev, kWideSplitDown, prev_norm, ly.in_norm, {&ly.q, &ly.k, &ly.v, &ly.attn_gate});
-            if constexpr (DO_TAPS) {
-                const int slot = tap_slot_of(l);
-                if (slot >= 0 && in_front)
-                    cudaMemcpyAsync(d_taps_m + (size_t)slot * kWideM * kH, d_h_m, (size_t)kWideM * kH * sizeof(float), cudaMemcpyDeviceToDevice, stream);
-                else if (slot >= 0) df.record_tap_wide(stream, d_h_m, slot, d_xq_wide, wide_xs(4), d_taps_m, d_valid);
-            }
-            wide_qkvg(ly);
-            wait_stage(ly);
-            wide_prep(ly);
-            if (l == kLayers - 1) break; // only the last layer's K/V are needed
-            wide_attn(ly);
-            if (ly.is_full) stage_layer(ly.full_i + 1);
-            wide_gate_rot(ly);
-            wide_o(ly);
-            wide_residual<2>(&ly.o, kWideSplitO, ly.post_attn, ly.pre_ffn, {&ly.mlp_gate, &ly.mlp_up});
-            wide_gate_up(ly);
-            wide_swiglu(ly);
-            wide_down(ly);
-            prev = &ly.mlp_down;
-            prev_norm = ly.post_ffn;
+    }
+    template <bool DO_TAPS>
+    void wide_layer(int l, bool full) {
+        const LayerPtrs& ly = L[l];
+        const Exl3Linear* prev = l > first_layer() ? &L[l - 1].mlp_down : nullptr;
+        wide_residual<4>(prev, kWideSplitDown, prev ? L[l - 1].post_ffn : nullptr, ly.in_norm, {&ly.q, &ly.k, &ly.v, &ly.attn_gate});
+        if constexpr (DO_TAPS) {
+            const int slot = tap_slot_of(l);
+            if (slot >= 0 && in_front)
+                cudaMemcpyAsync(d_taps_m + (size_t)slot * kWideM * kH, d_h_m, (size_t)kWideM * kH * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+            else if (slot >= 0) df.record_tap_wide(stream, d_h_m, slot, d_xq_wide, wide_xs(4), d_taps_m, d_valid);
         }
+        wide_qkvg(ly);
+        wait_stage(ly);
+        wide_prep(ly);
+        if (l == kLayers - 1) return; // only the last layer's K/V are needed
+        wide_attn(ly);
+        if (ly.is_full) stage_layer(ly.full_i + 1);
+        wide_gate_rot(ly);
+        wide_o(ly);
+        wide_residual<2>(&ly.o, kWideSplitO, ly.post_attn, ly.pre_ffn, {&ly.mlp_gate, &ly.mlp_up});
+        helper_wide_mlp(l, full);
+        wide_gate_up(ly);
+        wide_swiglu(ly);
+        wide_down(ly);
+    }
+    template <bool DO_TAPS>
+    void wide_end() {
         if (in_front) {
             const LayerPtrs& ly = L[front_layers - 1];
-            wide_residual<2>(prev, kWideSplitDown, prev_norm, ly.pre_ffn, {&ly.mlp_gate, &ly.mlp_up});
+            wide_residual<2>(&ly.mlp_down, kWideSplitDown, ly.post_ffn, ly.pre_ffn, {&ly.mlp_gate, &ly.mlp_up});
             return;
         }
         if constexpr (DO_TAPS) df.record_context_wide(stream, d_taps_m, d_overlay, d_xs_wide, d_pos, d_valid);
@@ -1013,7 +1295,7 @@ struct GlimmerRunner {
         launch_part(p, at, rows);
     }
     void launch_front(Pass& p, int at, int rows, const int32_t* toks) {
-        const bool   wide = &p == &ex_wide || &p == &ex_wide_tap;
+        const bool   wide = is_wide(p);
         const size_t row = (size_t)kH * sizeof(float);
         // Taps: [rows, 5, kH] in a verify pass, [slot, kWideM, kH] in a prefill chunk
         const int    n_taps = p.taps ? front_taps : 0;
@@ -1041,8 +1323,9 @@ struct GlimmerRunner {
         if (n_taps) cudaMemcpy2DAsync(wide ? d_overlay : d_taps_m, tap_pitch, hop.taps, tap_w, tap_w, tap_n, cudaMemcpyHostToDevice, stream);
         cudaEventRecord(hop.read, stream);
     }
+    bool is_wide(const Pass& p) const { return &p == &ex_wide || &p == &ex_wide_tap || &p == &ex_pair || &p == &ex_pair_tap; }
     void launch_part(Pass& p, int at, int rows) {
-        const bool wide = &p == &ex_wide || &p == &ex_wide_tap;
+        const bool wide = is_wide(p);
         const Range r = at + rows > kv.dev_ctx          ? kCold
                       : wide || at >= kTcMinPos         ? kFar
                       : at + rows <= kTcMinPos          ? kNear : kMixed;
@@ -1099,8 +1382,8 @@ struct GlimmerRunner {
     void capture_graphs() {
         auto define = [&](Pass& p, std::function<void()> record) {
             p.record = std::move(record);
-            p.taps = use_df && &p != &ex_step1 && &p != &ex_wide;
-            each_device([&]() { graph(p, &p == &ex_wide || &p == &ex_wide_tap ? kFar : kNear); });
+            p.taps = use_df && &p != &ex_step1 && &p != &ex_wide && &p != &ex_pair;
+            each_device([&]() { graph(p, is_wide(p) ? kFar : kNear); });
         };
         define(ex_step1, [this]() { record_forward_m<1, true, false>(); });
         if (use_df) {
@@ -1115,6 +1398,10 @@ struct GlimmerRunner {
             define(ex_wide_tap, [this]() { record_wide_prefill<true>(); });
         }
         define(ex_wide, [this]() { record_wide_prefill<false>(); });
+        if (mlp_share > 0) {
+            if (use_df) define(ex_pair_tap, [this]() { record_wide_pair<true>(); });
+            define(ex_pair, [this]() { record_wide_pair<false>(); });
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -1226,6 +1513,19 @@ struct GlimmerRunner {
         const size_t total = exec_prompt.size(), bulk_end = (total > 2) ? (total - 2) : 0;
         const size_t df_warm_start = (use_df && total > (size_t)kDfWindow) ? (total - kDfWindow) : pi;
         if (use_df && pi == 0) df.set_min_pos((int)df_warm_start, stream);
+
+        // Two chunks at a time while the global KV is all in VRAM: a cold pass has one staging buffer
+        while (mlp_share > 0 && pi + 2 * kWideM <= bulk_end && pos + 2 * kWideM <= kv.dev_ctx) {
+            for (int i = 0; i < 2; ++i) {
+                cudaMemcpyAsync(d_toks, &exec_prompt[pi + i * kWideM], kWideM * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+                gl_set_pass_kernel<<<1, 1, 0, stream>>>(d_pos, pos + i * kWideM, d_valid, kWideM);
+                swap_chunk();
+            }
+            pi  += 2 * kWideM;
+            launch_part(use_df && pi > df_warm_start ? ex_pair_tap : ex_pair, pos, 2 * kWideM);
+            pos += 2 * kWideM;
+            gl_set_pass_kernel<<<1, 1, 0, stream>>>(d_pos, pos, d_valid, kWideM);
+        }
 
         while (pi < bulk_end) {
             const int n = (int)std::min<size_t>(kWideM, bulk_end - pi);
@@ -1565,7 +1865,7 @@ struct GlimmerRunner {
         const double t_o    = bench_ms([&]() { step_sub<M>(ls.o, kQDim); }, 25) * 52.0;
         const double t_mgu  = bench_ms([&]() { step_gate_up<M>(ls); }, 20) * 52.0;
         const double t_swi  = bench_ms([&]() { step_swiglu<M>(ls); }, 40) * 52.0;
-        const double t_mdn  = bench_ms([&]() { step_sub<M>(ls.mlp_down, kI); }, 20) * 52.0;
+        const double t_mdn  = bench_ms([&]() { step_sub<M>(ls.mlp_down, own_cols); }, 20) * 52.0;
         const double t_lm   = bench_ms([&]() {
             launch_gl_exl3_mma<M, false, true>(stream, lm_head, d_xrot_h, d_logits_m, kH, lm_head_n);
         }, 15);
@@ -1612,6 +1912,40 @@ struct GlimmerRunner {
             std::printf(" | M1=%.2f ms\n", g);
         }
         std::fflush(stdout);
+    }
+
+    // Stages of the helper GPU at M = 16 and in a prefill chunk, summed over the layers
+    void profile_helper() {
+        constexpr int M = kMaxVer;
+        const int sp = gl_pick_split(2 * helper_cols, hp.sm_count, 2), sd = gl_pick_split(kH, hp.sm_count);
+        cudaStream_t st = hp.stream;
+        cudaEvent_t e0, e1;
+        auto bench = [&](int dev, cudaStream_t q, auto&& fn) {
+            cudaSetDevice(dev);
+            cudaEventCreate(&e0); cudaEventCreate(&e1);
+            for (int l = 0; l < kLayers; ++l) fn(l);
+            cudaStreamSynchronize(q);
+            cudaEventRecord(e0, q);
+            for (int i = 0; i < 10; ++i) for (int l = 0; l < kLayers; ++l) fn(l);
+            cudaEventRecord(e1, q);
+            cudaEventSynchronize(e1);
+            float ms = 0.0f;
+            cudaEventElapsedTime(&ms, e0, e1);
+            cudaEventDestroy(e0); cudaEventDestroy(e1);
+            cudaSetDevice(main_dev);
+            return (double)ms / 10;
+        };
+        const int words = kH * M / 8;
+        half *x = static_cast<half*>(ln.x), *xd = static_cast<half*>(hp.x_down);
+        float* up = hp.part + (size_t)sp * M * helper_cols;
+        const double send = bench(main_dev, stream, [&](int) { for (int i = 0; i < 2; ++i) gl_hop_copy_kernel<<<64, 256, 0, stream>>>(reinterpret_cast<uint4*>(xrot_slot<M>(i)), ln.h_x + i * words, words, nullptr, nullptr); });
+        const double recv = bench(front_dev, st, [&](int) { for (int i = 0; i < 2; ++i) gl_hop_copy_kernel<<<64, 256, 0, st>>>(ln.h_x + i * words, static_cast<uint4*>(ln.x) + i * words, words, nullptr, nullptr); });
+        const double dma  = bench(front_dev, st, [&](int) { cudaMemcpyAsync(ln.x, ln.h_x, (size_t)words * 32, cudaMemcpyHostToDevice, st); });
+        const double gu   = bench(front_dev, st, [&](int l) { GlExl3Batch<> b; b.add(hp.L[l].gate, x, hp.part, kH, helper_cols, sp); b.add(hp.L[l].up, x + (size_t)M * kH, up, kH, helper_cols, sp); launch_gl_exl3_batch<M>(st, b); });
+        const double sg   = bench(front_dev, st, [&](int l) { gl_swiglu_part_rot_kernel<<<dim3(helper_cols / 128, M), 32, 0, st>>>(hp.part, up, hp.L[l].gate.svh, hp.L[l].up.svh, hp.L[l].down.suh, xd, sp, M, helper_cols); });
+        const double dn   = bench(front_dev, st, [&](int l) { GlExl3Batch<> d; d.add(hp.L[l].down, xd, hp.part, helper_cols, kH, sd); launch_gl_exl3_batch<M>(st, d); });
+        const double out  = bench(front_dev, st, [&](int) { gl_hop_part_kernel<<<M, kResThreads, 0, st>>>(hp.part, sd, M, ln.h_part, ln.h_scale, nullptr); });
+        std::printf("KPROF helper M16 (ms / 52 layers): send=%.2f recv=%.2f (dma %.2f) gate_up=%.2f swiglu=%.2f down=%.2f part=%.2f | splits %d %d\n", send, recv, dma, gu, sg, dn, out, sp, sd);
     }
 
     // Detailed CUDA-event per-component microsecond profiler (M=1, M=8, M=16 + DFlash-2)
@@ -1662,6 +1996,7 @@ struct GlimmerRunner {
             }, 15);
             std::printf("KPROF df_draft16=%.3f ms | df_ctx4=%.3f ms\n", gdf, gctx);
         }
+        if (mlp_share > 0) profile_helper();
         profile_wide(bench_ms);
         restore_p();
 
@@ -1804,6 +2139,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[GLIMMER] Initialization failed!\n");
         return 1;
     }
+    runner.print_memory_map();
     std::printf("READY\n");
     std::fflush(stdout);
 
@@ -1989,6 +2325,8 @@ int main(int argc, char** argv) {
             size_t img_cursor = 0;
             size_t pi = runner.try_restore_prefix(prompt, img_cursor);
             if (pi == 0) runner.reset();
+            std::printf("C %zu\n", pi); // prompt tokens taken from the prefix cache
+            std::fflush(stdout);
 
             int32_t next_tok = runner.prefill_prompt_exact(prompt, pi, img_cursor);
 

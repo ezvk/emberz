@@ -70,8 +70,9 @@ inline bool is_glimmer_vision_tensor(const std::string& name) {
            name.rfind("model.perception_emb_norm", 0) == 0;
 }
 
-// Layers [0, front_layers) go to device front_dev, everything else to the current device.
-inline bool load_glimmer_exl3_model(const std::string& model_dir, GlimmerExl3Model& out, int front_layers = 0, int front_dev = 0) {
+// Layers [0, front_layers) go to device front_dev, everything else to the current device. With mlp_share = n, the last n of the
+// 39 blocks of 512 MLP channels of every layer go to front_dev instead, as tensors named "...@helper".
+inline bool load_glimmer_exl3_model(const std::string& model_dir, GlimmerExl3Model& out, int front_layers = 0, int front_dev = 0, int mlp_share = 0) {
     using namespace ember::exl3;
     auto t0 = std::chrono::steady_clock::now();
 
@@ -115,9 +116,19 @@ inline bool load_glimmer_exl3_model(const std::string& model_dir, GlimmerExl3Mod
         uint64_t             file_off;
         uint64_t             bytes;
         size_t               dst_off;
-        int                  dst_kind; // 0=host_embd, 1=vram_arena, 2=host_layers_mapped, 3=front_arena
+        int                  dst_kind; // 0=host_embd, 1=vram_arena, 2=host_layers_mapped, 3=front_arena, 4=both, cut in channels
         std::string          dtype;
         std::vector<int64_t> shape;
+        size_t               helper_off = 0; // dst_kind 4: `rows` rows, the last mlp_share / 39 of each at helper_off
+        size_t               rows = 1;
+    };
+
+    // Tensors with a channel dimension: columns of gate / up, rows of down
+    auto channel_rows = [&](const std::string& n, const std::vector<int64_t>& shape) -> size_t {
+        auto ends = [&](const char* s) { const size_t k = std::strlen(s); return n.size() > k && n.compare(n.size() - k, k, s) == 0; };
+        if (mlp_share <= 0 || n.find(".mlp.") == std::string::npos) return 0;
+        if (ends("gate_proj.trellis") || ends("up_proj.trellis")) return (size_t)shape[0];
+        return ends("gate_proj.svh") || ends("up_proj.svh") || ends("down_proj.trellis") || ends("down_proj.suh") ? 1 : 0;
     };
 
     std::vector<CopyItem> plan;
@@ -161,6 +172,13 @@ inline bool load_glimmer_exl3_model(const std::string& model_dir, GlimmerExl3Mod
             if (fp != std::string::npos && std::atoi(e.name.c_str() + fp + 8) < front_layers) {
                 plan.push_back({si, e.name, e.file_data_base + e.offset_begin, sz, front_cursor, 3, e.dtype, e.shape});
                 front_cursor = align256(front_cursor + sz);
+                continue;
+            }
+            if (const size_t rows = channel_rows(e.name, e.shape)) {
+                const size_t helper = sz / 39 * mlp_share;
+                plan.push_back({si, e.name, e.file_data_base + e.offset_begin, sz, vram_cursor, 4, e.dtype, e.shape, front_cursor, rows});
+                vram_cursor  = align256(vram_cursor + sz - helper);
+                front_cursor = align256(front_cursor + helper);
                 continue;
             }
             plan.push_back({si, e.name, e.file_data_base + e.offset_begin, sz, vram_cursor, 1, e.dtype, e.shape});
@@ -254,6 +272,24 @@ inline bool load_glimmer_exl3_model(const std::string& model_dir, GlimmerExl3Mod
             }
             if (front) cudaSetDevice(main_dev);
             out.tensors.emplace(item.name, LoadedTensor{dst_gpu, item.bytes, item.dtype, item.shape, true});
+        } else if (item.dst_kind == 4) {
+            std::vector<char> host(item.bytes);
+            f.read(host.data(), static_cast<std::streamsize>(item.bytes));
+            const size_t row = item.bytes / item.rows, helper = row / 39 * mlp_share, own = row - helper;
+            uint8_t* d_own = static_cast<uint8_t*>(out.vram_arena) + item.dst_off;
+            uint8_t* d_helper = static_cast<uint8_t*>(out.front_arena) + item.helper_off;
+            cudaError_t e1 = cudaMemcpy2D(d_own, own, host.data(), row, own, item.rows, cudaMemcpyHostToDevice);
+            cudaSetDevice(front_dev);
+            cudaError_t e2 = cudaMemcpy2D(d_helper, helper, host.data() + own, row, helper, item.rows, cudaMemcpyHostToDevice);
+            cudaSetDevice(main_dev);
+            if (e1 != cudaSuccess || e2 != cudaSuccess) {
+                std::fprintf(stderr, "[GLIMMER-LOADER] Copying %s failed\n", item.name.c_str());
+                cudaFreeHost(stage_pinned);
+                out.free_all();
+                return false;
+            }
+            out.tensors.emplace(item.name, LoadedTensor{d_own, own * item.rows, item.dtype, item.shape, true});
+            out.tensors.emplace(item.name + "@helper", LoadedTensor{d_helper, helper * item.rows, item.dtype, item.shape, true});
         } else if (item.dst_kind == 2) {
             uint8_t* dst_h = static_cast<uint8_t*>(out.host_layers_pinned) + item.dst_off;
             uint8_t* dst_d = static_cast<uint8_t*>(out.d_layers_mapped) + item.dst_off;
@@ -268,8 +304,9 @@ inline bool load_glimmer_exl3_model(const std::string& model_dir, GlimmerExl3Mod
     }
     cudaFreeHost(stage_pinned);
     if (out.front_arena_bytes > 0) {
-        std::fprintf(stderr, "[GLIMMER-LOADER] Layers 0..%d: %.3f GiB VRAM on device %d\n",
-                     front_layers - 1, out.front_arena_bytes / (double)(1ULL << 30), front_dev);
+        const std::string what = mlp_share > 0 ? std::to_string(mlp_share) + "/39 of every MLP" : "Layers 0.." + std::to_string(front_layers - 1);
+        std::fprintf(stderr, "[GLIMMER-LOADER] %s: %.3f GiB VRAM on device %d\n",
+                     what.c_str(), out.front_arena_bytes / (double)(1ULL << 30), front_dev);
     }
 
     auto t1 = std::chrono::steady_clock::now();

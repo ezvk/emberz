@@ -91,6 +91,13 @@ struct Exl3Linear {
     const half*     suh     = nullptr;
     const half*     svh     = nullptr;
     int             w16     = 64; // 16 * bpw: 32,40,48,56,64,72,80,96,112,128
+    bool            shared  = false; // the helper GPU computes the rest of this product, see GlRemotePart
+};
+
+// Partial product of the helper GPU in mapped host memory: FP16 in units of the row maximum.
+struct GlRemotePart {
+    const half*  part  = nullptr; // [rows, N]
+    const float* scale = nullptr; // [rows]
 };
 
 __device__ __forceinline__ float gl_bf16(uint16_t b) {
@@ -132,7 +139,7 @@ __device__ __forceinline__ float4 gl_load_bf4(const uint16_t* p) {
 
 // Sum the split-K partials [split, rows, N] of 4 columns, then H_128 and svh: v = final projection output.
 __device__ __forceinline__ void gl_reduce_rot_out(
-    const float* part, const half* svh, int split, int rows, int N, int m, int col, float (&v)[4]) {
+    const float* part, const half* svh, int split, int rows, int N, int m, int col, float (&v)[4], const GlRemotePart& remote = {}) {
     // All loads go out before the first sum: one memory latency instead of `split` in a row
     const float4* p = reinterpret_cast<const float4*>(part + (size_t)m * N + col);
     const size_t step = (size_t)rows * N / 4;
@@ -143,6 +150,11 @@ __device__ __forceinline__ void gl_reduce_rot_out(
     #pragma unroll
     for (int s = 0; s < kMaxSplit; ++s)
         if (s < split) { v[0] += a[s].x; v[1] += a[s].y; v[2] += a[s].z; v[3] += a[s].w; }
+    if (remote.part) {
+        const float4 r = gl_load_h4(remote.part + (size_t)m * N + col);
+        const float  u = remote.scale[m];
+        v[0] += r.x * u; v[1] += r.y * u; v[2] += r.z * u; v[3] += r.w * u;
+    }
     ember::exl3::warp_hadamard_128(v);
     const float4 sc = gl_load_h4(svh + col);
     v[0] *= sc.x; v[1] *= sc.y; v[2] *= sc.z; v[3] *= sc.w;
@@ -655,6 +667,7 @@ struct GlResidualStep {
     int8_t*         xq[4]     = {};      // Q8: [kWideM, kH] and its scale table, instead of rot
     float*          xs[4]     = {};
     const int*      valid_rows = nullptr;
+    GlRemotePart    remote;
 };
 
 constexpr int kResThreads = 416;
@@ -688,7 +701,7 @@ void gl_residual_step_kernel(GlResidualStep a) {
         float v[4][4], s = 0.0f;
         #pragma unroll
         for (int g = 0; g < 4; ++g) {
-            gl_reduce_rot_out(a.part, a.svh, a.split, a.rows, kH, m, col(g), v[g]);
+            gl_reduce_rot_out(a.part, a.svh, a.split, a.rows, kH, m, col(g), v[g], a.remote);
             s += v[g][0] * v[g][0] + v[g][1] * v[g][1] + v[g][2] * v[g][2] + v[g][3] * v[g][3];
         }
         const float inv = inv_rms(s, 0, kPostNormEps);
@@ -894,27 +907,27 @@ void gl_attn_merge_gate_rot_kernel(
     gl_store_xrot(x_rot + (size_t)m * kQDim, col, v);
 }
 
-// mlp gate/up partials -> x_rot[m] = H_128(silu(gate) * up * down_suh). Grid: dim3(156, M), 32 threads.
+// mlp gate/up partials -> x_rot[m] = H_128(silu(gate) * up * down_suh). Grid: dim3(I / 128, M), 32 threads.
 __global__ __launch_bounds__(32)
 void gl_swiglu_part_rot_kernel(
-    const float* __restrict__ gate_part, // [split, rows, 19968]
+    const float* __restrict__ gate_part, // [split, rows, I]
     const float* __restrict__ up_part,
     const half* __restrict__  gate_svh,
     const half* __restrict__  up_svh,
     const half* __restrict__  down_suh,
     half* __restrict__        x_rot,
-    int split, int rows) {
+    int split, int rows, int I) {
     const int m = blockIdx.y, col = blockIdx.x * 128 + (threadIdx.x & 31) * 4;
     float g[4], v[4];
-    gl_reduce_rot_out(gate_part, gate_svh, split, rows, kI, m, col, g);
-    gl_reduce_rot_out(up_part,   up_svh,   split, rows, kI, m, col, v);
+    gl_reduce_rot_out(gate_part, gate_svh, split, rows, I, m, col, g);
+    gl_reduce_rot_out(up_part,   up_svh,   split, rows, I, m, col, v);
     const float4 su = gl_load_h4(down_suh + col);
     v[0] *= g[0] / (1.0f + expf(-g[0])) * su.x;
     v[1] *= g[1] / (1.0f + expf(-g[1])) * su.y;
     v[2] *= g[2] / (1.0f + expf(-g[2])) * su.z;
     v[3] *= g[3] / (1.0f + expf(-g[3])) * su.w;
     ember::exl3::warp_hadamard_128(v);
-    gl_store_xrot(x_rot + (size_t)m * kI, col, v);
+    gl_store_xrot(x_rot + (size_t)m * I, col, v);
 }
 
 // =============================================================================
@@ -990,16 +1003,17 @@ void gl_swiglu_rot_q8_kernel(
     const half* __restrict__ gate_part, const half* __restrict__ up_part,
     const float* __restrict__ gate_unit, const float* __restrict__ up_unit, // [kWideM] row scales
     const half* __restrict__ gate_svh, const half* __restrict__ up_svh, const half* __restrict__ down_suh,
-    int8_t* __restrict__ xq, float* __restrict__ xs, const int* __restrict__ valid_rows) {
+    int8_t* __restrict__ xq, float* __restrict__ xs, const int* __restrict__ valid_rows, int segs) { // I = segs * 512
     const int m = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (m >= *valid_rows) return;
     __shared__ float sm[39];
     const float gu = gate_unit[m], uu = up_unit[m];
-    const size_t row = (size_t)m * kI;
+    const size_t row = (size_t)m * segs * kQSeg;
     float v[3][4][4], mx[3];
     #pragma unroll
     for (int i = 0; i < 3; ++i) {
         mx[i] = 0.0f;
+        if (warp * 3 + i >= segs) continue;
         #pragma unroll
         for (int g = 0; g < 4; ++g) {
             const int col = ((warp * 3 + i) * 4 + g) * 128 + lane * 4;
@@ -1020,14 +1034,67 @@ void gl_swiglu_rot_q8_kernel(
     __syncthreads();
     float rm = 0.0f;
     #pragma unroll
-    for (int w = 0; w < 39; ++w) rm = fmaxf(rm, sm[w]);
+    for (int w = 0; w < 39; ++w) if (w < segs) rm = fmaxf(rm, sm[w]);
     #pragma unroll
     for (int i = 0; i < 3; ++i) {
         const int seg = warp * 3 + i;
+        if (seg >= segs) break;
         const float iq = 1.0f / gl_q8_scale(mx[i], rm);
-        if (lane == 0) gl_put_q8_scales(xs, 39, m, seg, sm, rm);
+        if (lane == 0) gl_put_q8_scales(xs, segs, m, seg, sm, rm);
         #pragma unroll
         for (int g = 0; g < 4; ++g) gl_put_q8(xq + row, (seg * 4 + g) * 128 + lane * 4, v[i][g], iq);
+    }
+}
+
+// Two GPUs, shared MLP: buffers cross through mapped host memory. `n` counts 16-byte words; with `valid`, n is per row.
+__global__ void gl_hop_copy_kernel(const uint4* __restrict__ src, uint4* __restrict__ dst, int n, const int* valid, int* valid_out) {
+    if (valid) {
+        n *= *valid;
+        if (valid_out && blockIdx.x == 0 && threadIdx.x == 0) *valid_out = *valid;
+    }
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) dst[i] = src[i];
+}
+
+// FP16 inputs x[2, rows, kH] of gate and up -> parts[kHopParts, 2, rows, kH / kHopParts], in 16-byte words: the helper starts on
+// a part of K as soon as it has arrived.
+constexpr int kHopParts = 4;
+__global__ void gl_hop_send_kernel(const uint4* __restrict__ x, uint4* __restrict__ parts, int rows) {
+    constexpr int W = kH / 8, P = W / kHopParts;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < 2 * rows * W; i += gridDim.x * blockDim.x) {
+        const int row = i / W, w = i % W; // row of [2, rows]
+        parts[((size_t)(w / P) * 2 * rows + row) * P + w % P] = x[i];
+    }
+}
+
+// Partials [split, rows, kH] of the helper GPU -> GlRemotePart. One row per block, 416 threads.
+__global__ __launch_bounds__(kResThreads)
+void gl_hop_part_kernel(const float* __restrict__ part, int split, int rows, half* __restrict__ out, float* __restrict__ scale, const int* valid) {
+    const int m = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (valid && m >= *valid) return;
+    __shared__ float sm[13];
+    float v[4][4], mx = 0.0f;
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const size_t at = (size_t)m * kH + (warp * 4 + g) * 128 + lane * 4;
+        v[g][0] = v[g][1] = v[g][2] = v[g][3] = 0.0f;
+        for (int s = 0; s < split; ++s) {
+            const float4 p = *reinterpret_cast<const float4*>(part + (size_t)s * rows * kH + at);
+            v[g][0] += p.x; v[g][1] += p.y; v[g][2] += p.z; v[g][3] += p.w;
+        }
+        mx = fmaxf(mx, gl_amax4(v[g]));
+    }
+    mx = gl_wmax(mx);
+    if (lane == 0) sm[warp] = mx;
+    __syncthreads();
+    #pragma unroll
+    for (int w = 0; w < 13; ++w) mx = fmaxf(mx, sm[w]);
+    const float u = mx > 1e-20f ? mx : 1.0f, iu = 1.0f / u;
+    if (threadIdx.x == 0) scale[m] = u;
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const half2 a = __floats2half2_rn(v[g][0] * iu, v[g][1] * iu), b = __floats2half2_rn(v[g][2] * iu, v[g][3] * iu);
+        *reinterpret_cast<uint2*>(out + (size_t)m * kH + (warp * 4 + g) * 128 + lane * 4) =
+            make_uint2(*reinterpret_cast<const uint32_t*>(&a), *reinterpret_cast<const uint32_t*>(&b));
     }
 }
 

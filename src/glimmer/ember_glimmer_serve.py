@@ -11,6 +11,9 @@ backed by native CUDA glimmer_worker.exe with:
 
 import argparse
 import base64
+import collections
+import contextlib
+import ctypes
 import datetime
 import hashlib
 import html
@@ -649,6 +652,134 @@ def parse_atem_tool_calls(body: str, tools: list | None = None) -> list[dict]:
 
 
 # -----------------------------------------------------------------------------
+# Live state for the web console (GET / and GET /stats)
+# -----------------------------------------------------------------------------
+class Monitor:
+    """What the server is doing and has done lately. Holds counts and timings only, never prompt or reply text."""
+
+    SERIES_S = 120
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.started = time.time()
+        self.requests: collections.deque = collections.deque(maxlen=100)
+        self.current: dict | None = None
+        self.per_second: collections.deque = collections.deque(maxlen=self.SERIES_S + 5)  # [second, tokens]
+        self.log: collections.deque = collections.deque(maxlen=400)  # (number, time, line)
+        self.n_req = self.n_log = 0
+        self.total = {"requests": 0, "prompt": 0, "cached": 0, "out": 0}
+        self.memory: list[dict] = []  # per GPU of the model: bytes of each layer, drafter, KV cache
+        self._nvml = None
+
+    @contextlib.contextmanager
+    def request(self, **info):
+        with self.lock:
+            self.n_req += 1
+            rec = {"id": self.n_req, "at": time.time(), "state": "queued", "prompt": 0, "cached": None, "out": 0,
+                   "read_s": None, "write_s": 0.0, "rounds": 0, "finish": None, "error": None, "end": None, **info}
+            self.requests.appendleft(rec)
+        try:
+            yield rec
+        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+            rec["finish"] = "client_gone"
+            raise
+        except BaseException as e:
+            rec["error"] = type(e).__name__
+            raise
+        finally:
+            with self.lock:
+                rec["end"] = time.time()
+                rec["state"] = "error" if rec["error"] else "done"
+                if self.current is rec:
+                    self.current = None
+                self.total["requests"] += 1
+                self.total["prompt"] += rec["prompt"]
+                self.total["cached"] += rec["cached"] or 0
+                self.total["out"] += rec["out"]
+
+    def token(self, now: float):
+        sec = int(now)
+        with self.lock:
+            if self.per_second and self.per_second[-1][0] == sec:
+                self.per_second[-1][1] += 1
+            else:
+                self.per_second.append([sec, 1])
+
+    def add_log(self, line: str):
+        with self.lock:
+            self.n_log += 1
+            self.log.append((self.n_log, time.time(), line))
+
+    def gpus(self) -> list[dict]:
+        """Read through NVML; an empty list where it is missing."""
+        try:
+            if self._nvml is None:
+                lib = ctypes.CDLL("nvml.dll" if os.name == "nt" else "libnvidia-ml.so.1")
+                if lib.nvmlInit_v2() != 0:
+                    raise OSError("nvmlInit failed")
+                self._nvml = lib
+            lib, out, n = self._nvml, [], ctypes.c_uint()
+            memory = {}
+            for part in self.memory:
+                h, index = ctypes.c_void_p(), ctypes.c_uint()
+                if lib.nvmlDeviceGetHandleByPciBusId_v2(part["bus"].encode(), ctypes.byref(h)) == 0:
+                    lib.nvmlDeviceGetIndex(h, ctypes.byref(index))
+                    memory[index.value] = part
+            lib.nvmlDeviceGetCount_v2(ctypes.byref(n))
+            for i in range(n.value):
+                h, name = ctypes.c_void_p(), ctypes.create_string_buffer(96)
+                mem, util = (ctypes.c_ulonglong * 3)(), (ctypes.c_uint * 2)()
+                temp, power = ctypes.c_uint(), ctypes.c_uint()
+                if lib.nvmlDeviceGetHandleByIndex_v2(i, ctypes.byref(h)) != 0:
+                    continue
+                lib.nvmlDeviceGetName(h, name, 96)
+                lib.nvmlDeviceGetMemoryInfo(h, mem)
+                lib.nvmlDeviceGetUtilizationRates(h, util)
+                lib.nvmlDeviceGetTemperature(h, 0, ctypes.byref(temp))
+                lib.nvmlDeviceGetPowerUsage(h, ctypes.byref(power))
+                out.append({"name": name.value.decode(), "total": mem[0], "used": mem[2], "util": util[0],
+                            "temp": temp.value, "watts": power.value / 1000, "memory": memory.get(i)})
+            return out
+        except (OSError, AttributeError):
+            self._nvml = False if self._nvml is None else self._nvml
+            return []
+
+    def snapshot(self, since: int) -> dict:
+        gpus = self.gpus() if self._nvml is not False else []
+        now = time.time()
+        with self.lock:
+            counts = dict(self.per_second)
+            last = int(now) - 1  # the running second is not complete yet
+            return {
+                "now": now, "started": self.started, "total": dict(self.total), "gpus": gpus,
+                "series": [counts.get(t, 0) for t in range(last - self.SERIES_S + 1, last + 1)],
+                "requests": [dict(r) for r in self.requests],
+                "log": [e for e in self.log if e[0] > since],
+            }
+
+
+MONITOR = Monitor()
+
+
+class _LogTee(io.TextIOBase):
+    """stdout that also keeps the last lines for the console."""
+
+    def __init__(self, out):
+        self.out, self.part = out, threading.local()
+
+    def write(self, text: str) -> int:
+        self.out.write(text)
+        *lines, self.part.text = (getattr(self.part, "text", "") + text).split("\n")
+        for line in lines:
+            if line.strip():
+                MONITOR.add_log(line)
+        return len(text)
+
+    def flush(self):
+        self.out.flush()
+
+
+# -----------------------------------------------------------------------------
 # Native CUDA glimmer_worker.exe Process Bridge
 # -----------------------------------------------------------------------------
 def _muse_smart_resize(width: int, height: int, patch_size: int = 28, max_tokens: int = 1024) -> tuple[int, int]:
@@ -768,6 +899,8 @@ class GlimmerWorkerBridge:
                 self.ready = True
                 print("[GLIMMER-SERVE] Muse-Glimmer-1.5-30B EXL3 worker READY!", flush=True)
                 break
+            elif line.startswith("MEM "):
+                MONITOR.memory = json.loads(line[4:])
             elif line:
                 print(line, flush=True)
         if not self.ready:
@@ -798,6 +931,9 @@ class GlimmerWorkerBridge:
             done_seen = False
             t_start = t_last = time.time()
             n_tok = n_last = 0
+            rec = MONITOR.current or {}
+            rec["state"] = "reading"
+            t_first = None
             try:
                 for line in self.proc.stdout:
                     line = line.strip()
@@ -806,6 +942,13 @@ class GlimmerWorkerBridge:
                             raise ConnectionAbortedError("client disconnected")
                         n_tok += 1
                         now = time.time()
+                        MONITOR.token(now)
+                        if t_first is None:
+                            t_first = now
+                            if rec.get("read_s") is None:
+                                rec["read_s"] = now - t_start
+                            rec["state"] = "writing"
+                        rec["out"] = rec.get("out", 0) + 1
                         if now - t_last >= 5.0:
                             print(
                                 f"[LIVE] {n_tok} tok | {(n_tok - n_last) / (now - t_last):.1f} tok/s now | "
@@ -814,14 +957,21 @@ class GlimmerWorkerBridge:
                             )
                             t_last, n_last = now, n_tok
                         yield int(line[2:])
+                    elif line.startswith("C "):
+                        if rec.get("cached") is None:
+                            rec["cached"] = int(line[2:])
                     elif line.startswith("DONE"):
                         done_seen = True
+                        m = re.search(r"rounds=(\d+)", line)
+                        rec["rounds"] = rec.get("rounds", 0) + (int(m.group(1)) if m else 0)
                         parts = line.split()
                         tps = float(parts[2]) if len(parts) >= 3 else 0.0
                         extra = " ".join(parts[3:]).strip("()")
                         print(f"[GEN] {parts[1]} tokens @ {tps:.1f} tok/s (prompt={n_prompt}) {extra}", flush=True)
                         break
             finally:
+                if t_first is not None:
+                    rec["write_s"] = rec.get("write_s", 0.0) + time.time() - t_first
                 if not done_seen:
                     try:
                         self.proc.stdin.write("CANCEL\n")
@@ -1021,8 +1171,29 @@ def make_handler(tok: GlimmerBpeTokenizer, worker: GlimmerWorkerBridge, model_id
             self.send_header("Access-Control-Allow-Headers", "*")
             self.end_headers()
 
+        def _send_local(self, body: bytes, ctype: str):
+            """For the console only: no CORS header, so other sites cannot read it."""
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+                                                        "img-src data: blob:; connect-src 'self'; base-uri 'none'; form-action 'none'")
+            self.end_headers()
+            self.wfile.write(body)
+
         def do_GET(self):
-            if self.path == "/health":
+            path, _, query = self.path.partition("?")
+            if path in ("/", "/index.html"):
+                with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "console.html"), "rb") as f:
+                    self._send_local(f.read(), "text/html; charset=utf-8")
+            elif path == "/stats":
+                m = re.search(r"(?:^|&)since=(\d+)", query)
+                state = MONITOR.snapshot(int(m.group(1)) if m else 0)
+                state.update(model=model_id, context=worker.max_ctx, ready=worker.ready, reasoning_budget=REASONING_BUDGET)
+                self._send_local(json.dumps(state).encode("utf-8"), "application/json")
+            elif self.path == "/health":
                 self._send_json(200 if worker.ready else 503, {"status": "ok" if worker.ready else "loading"})
             elif self.path in ("/v1/models", "/models"):
                 self._send_json(200, {
@@ -1054,7 +1225,9 @@ def make_handler(tok: GlimmerBpeTokenizer, worker: GlimmerWorkerBridge, model_id
             pres_pen = float(req.get("presence_penalty", 0.0))
             response_format = req.get("response_format")
 
-            with worker.req_lock:
+            with MONITOR.request(effort=str(reasoning_effort), tools=len(tools or []), images=0) as rec, worker.req_lock:
+                MONITOR.current = rec
+                rec["state"] = "preparing"
                 worker.clear_images()
                 n_imgs = 0
                 def _on_img(u: str) -> int:
@@ -1074,6 +1247,7 @@ def make_handler(tok: GlimmerBpeTokenizer, worker: GlimmerWorkerBridge, model_id
                     )
                 except ImageError as e:
                     print(f"[IMG] {e}", flush=True)
+                    rec["error"] = str(e)
                     self._send_json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
                     return
                 prompt_ids = tok.encode_with_specials(prompt_text)
@@ -1083,8 +1257,11 @@ def make_handler(tok: GlimmerBpeTokenizer, worker: GlimmerWorkerBridge, model_id
                     flush=True,
                 )
 
+                rec.update(prompt=len(prompt_ids), images=n_imgs)
+
                 room = worker.max_ctx - len(prompt_ids) - CTX_RESERVE
                 if room < 1:
+                    rec["error"] = "context_length_exceeded"
                     self._send_json(400, {"error": {
                         "message": f"The prompt has {len(prompt_ids)} tokens and does not fit in the {worker.max_ctx} token context.",
                         "type": "invalid_request_error",
@@ -1121,6 +1298,7 @@ def make_handler(tok: GlimmerBpeTokenizer, worker: GlimmerWorkerBridge, model_id
                         ):
                             if kind == "end":
                                 break
+                            rec["state"] = "thinking" if kind == "reasoning" else "writing"
                             if kind == "reasoning":
                                 delta = {"reasoning_content": payload}
                             elif kind == "content":
@@ -1139,9 +1317,10 @@ def make_handler(tok: GlimmerBpeTokenizer, worker: GlimmerWorkerBridge, model_id
                             }
                             self._write_sse_chunk(f"data: {json.dumps(chunk)}\n\n")
 
+                        rec["finish"] = _finish_reason(n_comp, max_tokens, tc_count > 0)
                         done_chunk = {
                             "id": cid, "object": "chat.completion.chunk", "created": created, "model": model_id,
-                            "choices": [{"index": 0, "delta": {}, "finish_reason": _finish_reason(n_comp, max_tokens, tc_count > 0)}],
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": rec["finish"]}],
                         }
                         self._write_sse_chunk(f"data: {json.dumps(done_chunk)}\n\n")
                         if include_usage:
@@ -1155,7 +1334,7 @@ def make_handler(tok: GlimmerBpeTokenizer, worker: GlimmerWorkerBridge, model_id
                         self.wfile.write(b"0\r\n\r\n")
                         self.wfile.flush()
                     except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
-                        pass
+                        rec["finish"] = "client_gone"
                 else:
                     content_parts, think_parts, tool_calls = [], [], []
                     n_comp = 0
@@ -1165,6 +1344,7 @@ def make_handler(tok: GlimmerBpeTokenizer, worker: GlimmerWorkerBridge, model_id
                     ):
                         if kind == "end":
                             break
+                        rec["state"] = "thinking" if kind == "reasoning" else "writing"
                         if kind == "reasoning":
                             think_parts.append(payload)
                         elif kind == "content":
@@ -1181,9 +1361,10 @@ def make_handler(tok: GlimmerBpeTokenizer, worker: GlimmerWorkerBridge, model_id
                         msg["reasoning_content"] = "".join(think_parts)
                     if tool_calls:
                         msg["tool_calls"] = tool_calls
+                    rec["finish"] = _finish_reason(n_comp, max_tokens, bool(tool_calls))
                     self._send_json(200, {
                         "id": cid, "object": "chat.completion", "created": created, "model": model_id,
-                        "choices": [{"index": 0, "message": msg, "finish_reason": _finish_reason(n_comp, max_tokens, bool(tool_calls))}],
+                        "choices": [{"index": 0, "message": msg, "finish_reason": rec["finish"]}],
                         "usage": {"prompt_tokens": len(prompt_ids), "completion_tokens": n_comp, "total_tokens": len(prompt_ids) + n_comp},
                     })
 
@@ -1226,6 +1407,7 @@ def main():
     REASONING_BUDGET = max(0, args.reasoning_budget)
     # A plain SIGTERM would leave the worker running, with its VRAM, until the current reply ends.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    sys.stdout = _LogTee(sys.stdout)
 
     if _PILImage is None or _np is None:
         print("[GLIMMER-SERVE] Image input is off: pip install pillow numpy", flush=True)

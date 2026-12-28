@@ -1,0 +1,503 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ember</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M16 3c2 6 9 9 9 17a9 9 0 0 1-18 0c0-4 2-6 4-8 0 3 1 4 3 5 1-5-1-9 2-14z' fill='%23f47230'/%3E%3C/svg%3E">
+<style>
+:root{color-scheme:light;--page:#f7f6f4;--surface:#fff;--ink:#191919;--ink2:#666;--line:#e4e2de;--wash:#f0eeea;
+--v1:#257de0;--v2:#f47230;--v3:#00b894;--v4:#f2a600;--v5:#ee7fac;--v6:#8a8780;--v0:#e9e6e1;--series:#257de0;--track:#dcebfc;--ember:#c9501a;--ember-ink:#fff;--good:#0aac23;--warn:#fbb315;--crit:#dc3c3d;--code:#f4f2ee}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--page:#121212;--surface:#191919;--ink:#efefef;--ink2:#9c9c9c;--line:#2e2e2e;--wash:#242424;
+--v1:#338ced;--v2:#e76624;--v3:#00a888;--v4:#d28e05;--v5:#e24d8b;--v6:#77756f;--v0:#2b2b2b;--series:#338ced;--track:#17304d;--ember:#e76624;--ember-ink:#141414;--code:#101010}}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;height:100dvh;display:flex;flex-direction:column;background:var(--page);color:var(--ink);font:15px/1.55 system-ui,"Segoe UI",sans-serif}
+button,select,input,textarea{font:inherit;color:inherit}
+button{cursor:pointer}
+:focus-visible{outline:2px solid var(--series);outline-offset:2px}
+.mono,code,pre{font-family:ui-monospace,"JetBrains Mono",Menlo,Consolas,monospace}
+header{display:flex;align-items:center;gap:8px 18px;flex-wrap:wrap;padding:10px 20px;border-bottom:1px solid var(--line);background:var(--surface)}
+.brand{display:flex;align-items:center;gap:8px;font-weight:650;font-size:17px}
+.brand svg{width:22px;height:22px}
+nav{display:flex;gap:4px}
+nav button{border:0;background:none;padding:6px 12px;border-radius:7px;color:var(--ink2)}
+nav button[aria-current=page]{background:var(--wash);color:var(--ink);font-weight:600}
+.model{color:var(--ink2);font-size:13px;margin-left:auto;overflow-wrap:anywhere}
+.state{display:inline-flex;align-items:center;gap:7px;font-size:13px;white-space:nowrap}
+.dot{width:9px;height:9px;border-radius:50%;background:var(--ink2);flex:none}
+.dot.on{background:var(--good)}.dot.busy{background:var(--series)}.dot.off{background:none;border:2px solid var(--ink2)}.dot.bad{background:var(--crit)}
+main{flex:1;min-height:0}
+.btn{border:1px solid var(--line);background:var(--surface);border-radius:8px;padding:6px 13px}
+.btn:hover{background:var(--wash)}
+.btn.go{background:var(--ember);border-color:var(--ember);color:var(--ember-ink);font-weight:600}
+.btn:disabled{opacity:.5;cursor:default}
+
+/* discussion */
+#chat{display:flex;flex-direction:column;height:100%}
+#msgs{flex:1;overflow-y:auto;padding:24px 20px}
+.in{max-width:820px;margin:0 auto}
+.empty{color:var(--ink2);padding-top:14vh;text-align:center}
+.msg{margin:0 0 22px}
+.msg.user{margin-left:auto;width:fit-content;max-width:85%;background:var(--wash);border-radius:12px;padding:10px 15px;white-space:pre-wrap;overflow-wrap:anywhere}
+.msg.user img{display:block;max-width:260px;max-height:200px;border-radius:7px;margin-bottom:8px}
+.msg details{border-left:2px solid var(--line);padding-left:13px;margin-bottom:12px;color:var(--ink2);font-size:14px}
+.msg summary{cursor:pointer}
+.think{white-space:pre-wrap;overflow-wrap:anywhere;max-height:340px;overflow-y:auto;margin-top:6px}
+.meta{color:var(--ink2);font-size:12.5px;margin-top:8px}
+.err{color:var(--ink);border:1px solid var(--crit);border-radius:8px;padding:9px 13px}
+.md{overflow-wrap:anywhere}
+.md>:first-child{margin-top:0}.md>:last-child{margin-bottom:0}
+.md h1,.md h2,.md h3,.md h4{line-height:1.3;margin:1.3em 0 .5em;font-size:1.08em}
+.md h1{font-size:1.35em}.md h2{font-size:1.2em}
+.md p,.md ul,.md ol,.md blockquote{margin:.7em 0}
+.md ul,.md ol{padding-left:1.6em}
+.md blockquote{border-left:3px solid var(--line);padding-left:13px;color:var(--ink2);margin-left:0}
+.md code{background:var(--code);border-radius:4px;padding:.1em .35em;font-size:.89em}
+.md .code{position:relative;margin:.9em 0}
+.md pre{background:var(--code);border:1px solid var(--line);border-radius:9px;padding:13px 15px;overflow-x:auto;margin:0;line-height:1.5}
+.md pre code{background:none;padding:0;font-size:13px}
+.md .code button{position:absolute;top:7px;right:7px;font-size:12px;padding:2px 9px}
+a{color:var(--series)}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:13.5px}
+th{font-weight:500;color:var(--ink2);text-align:left}
+th,td{padding:7px 10px;border-bottom:1px solid var(--line);white-space:nowrap}
+td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}
+.md td,.md th{white-space:normal}
+#composer{border-top:1px solid var(--line);background:var(--surface);padding:12px 20px 14px}
+#input{width:100%;resize:none;border:1px solid var(--line);border-radius:10px;padding:10px 13px;background:var(--page);max-height:34vh;display:block}
+.row{display:flex;align-items:center;gap:8px;margin-top:9px;flex-wrap:wrap}
+.grow{flex:1}
+select,input[type=number]{border:1px solid var(--line);border-radius:7px;background:var(--surface);padding:5px 8px}
+label.f{font-size:13px;color:var(--ink2);display:inline-flex;align-items:center;gap:7px}
+#opts{display:grid;gap:10px;padding:12px 0 2px}
+#opts textarea{width:100%;border:1px solid var(--line);border-radius:8px;background:var(--page);padding:8px 11px;resize:vertical}
+#thumbs{display:flex;gap:8px;flex-wrap:wrap}
+#thumbs button{border:1px solid var(--line);border-radius:8px;padding:3px;background:none;margin-bottom:8px}
+#thumbs img{height:54px;display:block;border-radius:5px}
+
+/* console */
+#console{height:100%;overflow-y:auto;padding:20px}
+.wrap{max-width:1240px;margin:0 auto;display:grid;gap:16px}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:16px 18px;min-width:0}
+.card h2{font-size:14px;font-weight:600;margin:0 0 4px}
+.hero{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);gap:16px}
+.big{font-size:52px;font-weight:650;line-height:1.1}
+.big small,.val small{font-size:15px;font-weight:400;color:var(--ink2);margin-left:7px}
+.sub{color:var(--ink2);font-size:13px;min-height:1.55em}
+.tiles{display:grid;grid-template-columns:1fr 1fr;gap:16px 20px;align-content:start}
+.tiles h2{color:var(--ink2);font-weight:500;font-size:13px;margin:0}
+.val{font-size:25px;font-weight:600;line-height:1.3}
+.plot{position:relative;margin-top:10px}
+.plot svg{display:block;width:100%;height:170px;overflow:visible}
+.plot text{fill:var(--ink2);font-size:11px;font-variant-numeric:tabular-nums}
+.tip{position:absolute;top:0;pointer-events:none;background:var(--ink);color:var(--surface);border-radius:7px;padding:4px 9px;font-size:12px;white-space:nowrap}
+.tip b{font-size:14px}
+.vals summary{color:var(--ink2);font-size:12.5px;cursor:pointer;margin-top:6px}
+.vals div{max-height:200px;overflow:auto}
+.gpus{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,430px),1fr));gap:16px}
+.vox{position:relative;margin:6px 0 10px}
+.vox canvas{display:block;width:100%}
+.legend{display:grid;grid-template-columns:repeat(auto-fill,minmax(178px,1fr));gap:3px 18px;font-size:13px;margin:0;padding:0;list-style:none}
+.legend li{display:flex;align-items:center;gap:8px}
+.legend i{width:11px;height:11px;border-radius:2px;flex:none}
+.legend b{margin-left:auto;font-weight:500;font-variant-numeric:tabular-nums}
+.gpus h2{display:flex;justify-content:space-between;gap:12px}
+.gpus h2 span{font-weight:400;color:var(--ink2)}
+.meter{height:8px;border-radius:4px;background:var(--track);overflow:hidden;margin:7px 0 5px}
+.meter i{display:block;height:100%;border-radius:4px;background:var(--series)}
+#log{height:260px;overflow:auto;font-size:12.5px;line-height:1.6;white-space:pre-wrap;overflow-wrap:anywhere;margin-top:8px}
+#log time{color:var(--ink2);margin-right:9px}
+.banner{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+.stale{opacity:.55}
+@media(max-width:820px){.hero{grid-template-columns:minmax(0,1fr)}.model{margin-left:0;width:100%;order:9}#console,#msgs{padding:14px}.big{font-size:42px}}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M16 3c2 6 9 9 9 17a9 9 0 0 1-18 0c0-4 2-6 4-8 0 3 1 4 3 5 1-5-1-9 2-14z" fill="var(--ember)"/></svg>Ember</div>
+  <nav aria-label="Vues"><button type="button" data-view="chat">Discussion</button><button type="button" data-view="console">Console</button></nav>
+  <div class="model" id="model"></div>
+  <div class="state" role="status"><span class="dot" id="dot"></span><span id="state">Connexion</span></div>
+</header>
+
+<main>
+<section id="chat" aria-label="Discussion">
+  <div id="msgs"><div class="in" id="list"></div></div>
+  <form id="composer" novalidate><div class="in">
+    <div id="thumbs"></div>
+    <textarea id="input" rows="2" aria-label="Message" placeholder="Écris un message. Entrée pour envoyer, Maj+Entrée pour aller à la ligne."></textarea>
+    <div class="row">
+      <button type="button" class="btn" id="attach">Image</button><input type="file" id="file" accept="image/*" multiple hidden>
+      <label class="f">Réflexion <select id="effort"><option value="low">faible</option><option value="medium">moyenne</option><option value="high" selected>haute</option><option value="xhigh">maximale</option></select></label>
+      <button type="button" class="btn" id="more" aria-expanded="false" aria-controls="opts">Réglages</button>
+      <span class="grow"></span>
+      <button type="button" class="btn" id="fresh">Nouvelle discussion</button>
+      <button type="submit" class="btn go" id="send">Envoyer</button>
+    </div>
+    <div id="opts" hidden>
+      <label class="f" for="system">Consigne système</label><textarea id="system" rows="3"></textarea>
+      <div class="row" style="margin:0"><label class="f">Température <input type="number" id="temp" min="0" max="2" step="0.1" value="1"></label>
+      <label class="f">Longueur maximale (jetons) <input type="number" id="max" min="16" step="1024" value="16384"></label></div>
+    </div>
+  </div></form>
+</section>
+
+<section id="console" aria-label="Console" hidden><div class="wrap">
+  <div class="card banner" id="banner" hidden><span id="banner-text"></span><button type="button" class="btn go" id="wake"></button></div>
+  <div class="hero" id="live">
+    <div class="card">
+      <h2 id="w-title">Vitesse d'écriture</h2>
+      <div class="big"><span id="w-now">–</span><small>jetons/s</small></div>
+      <div class="sub" id="w-sub"></div>
+      <div class="plot" id="plot"><svg role="img" aria-label="Jetons écrits par seconde, deux dernières minutes" tabindex="0"></svg><div class="tip" hidden></div></div>
+      <details class="vals"><summary>Voir les valeurs</summary><div id="vals"></div></details>
+    </div>
+    <div class="card tiles">
+      <div><h2>Lecture</h2><div class="val" id="r-val">–</div><div class="sub" id="r-sub"></div></div>
+      <div><h2>Jetons acceptés par tour</h2><div class="val" id="a-val">–</div><div class="sub">sur 16 proposés</div></div>
+      <div style="grid-column:1/-1"><h2>Contexte de la dernière demande</h2><div class="val" id="c-val">–</div><div class="meter"><i id="c-bar" style="width:0"></i></div><div class="sub" id="c-sub"></div></div>
+      <div><h2>En attente</h2><div class="val" id="q-val">0</div><div class="sub">une demande à la fois</div></div>
+      <div><h2>Depuis le démarrage</h2><div class="val" id="t-val">0</div><div class="sub" id="t-sub"></div></div>
+    </div>
+  </div>
+  <div><div class="gpus" id="gpus"></div><p class="sub" id="vox-note" style="margin:8px 2px 0" hidden>Un bloc vaut 32 Mio. La vague montre le passage dans les couches, au ralenti : en vrai il dure environ 30 ms.</p></div>
+  <div class="card"><h2>Demandes</h2><div class="scroll"><table><thead><tr><th>Heure</th><th>État</th><th class="n">Entrée</th><th class="n">Déjà en cache</th><th class="n">Lecture</th><th class="n">Sortie</th><th class="n">Écriture</th><th class="n">Outils</th><th class="n">Images</th><th>Réflexion</th></tr></thead><tbody id="reqs"></tbody></table></div></div>
+  <div class="card"><h2>Journal</h2><div id="log" class="mono" tabindex="0" role="log" aria-live="off"></div></div>
+</div></section>
+</main>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id), el = (t, c, x) => { const e = document.createElement(t); if (c) e.className = c; if (x != null) e.textContent = x; return e; };
+const nf = (d = 0) => new Intl.NumberFormat("fr-FR", {maximumFractionDigits: d, minimumFractionDigits: d});
+const n0 = v => nf().format(v), n1 = v => nf(1).format(v), hour = t => new Date(t * 1000).toLocaleTimeString("fr-FR");
+const store = { get(k) { try { return localStorage.getItem("ember." + k); } catch { return null; } }, set(k, v) { try { localStorage.setItem("ember." + k, v); } catch {} } };
+
+/* ---- vues ---- */
+let view = "chat";
+function show(v) {
+  view = v === "console" ? "console" : "chat";
+  $("chat").hidden = view !== "chat"; $("console").hidden = view !== "console";
+  document.querySelectorAll("nav button").forEach(b => b.dataset.view === view ? b.setAttribute("aria-current", "page") : b.removeAttribute("aria-current"));
+  if (location.hash.slice(1) !== view) history.replaceState(null, "", "#" + view);
+  active(); if (last) draw(last);
+}
+document.querySelectorAll("nav button").forEach(b => b.onclick = () => show(b.dataset.view));
+addEventListener("hashchange", () => show(location.hash.slice(1)));
+
+/* ---- suivi ----
+   Derrière llama-swap, toute requête sous /upstream/<modèle>/ charge ce modèle (et décharge l'autre). La page regarde donc
+   d'abord /running, qui ne charge rien, et ne parle au moteur que s'il est déjà là. Après dix minutes sans activité elle se met
+   en pause, pour ne pas empêcher le déchargement automatique. */
+const up = location.pathname.match(/^\/upstream\/(.+?)\/(?:index\.html)?$/), NAME = up && decodeURIComponent(up[1]);
+const SLEEP = 10 * 60e3;
+let last = null, since = 0, lastUse = Date.now(), mode = "wait", timer = 0, started = 0;
+const active = () => { const slept = mode === "sleep"; lastUse = Date.now(); if (slept) tick(); };
+["pointerdown", "keydown"].forEach(e => addEventListener(e, active));
+document.addEventListener("visibilitychange", () => { if (!document.hidden) { active(); tick(); } });
+
+async function loaded() {
+  if (!NAME) return true;
+  const r = await fetch("/running", {cache: "no-store"});
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  return ((await r.json()).running || []).some(m => m.model === NAME && m.state === "ready");
+}
+async function tick(force) {
+  clearTimeout(timer);
+  if (document.hidden && !force) return;
+  let wait = 3000;
+  try {
+    if (!force && Date.now() - lastUse > SLEEP) { setMode("sleep"); return; }
+    if (force || await loaded()) {
+      const r = await fetch("stats?since=" + since, {cache: "no-store"});
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      const s = await r.json();
+      if (s.started !== started) { started = s.started; if (since) { since = 0; $("log").textContent = ""; timer = setTimeout(tick, 0); return; } }
+      for (const [n, t, line] of s.log) { since = n; addLog(t, line); }
+      last = s; setMode("on"); draw(s);
+      if (s.requests.some(r => !r.end)) { lastUse = Date.now(); wait = 1000; }
+    } else { setMode("off"); wait = 5000; }
+  } catch { setMode("lost"); wait = 5000; }
+  clearTimeout(timer); timer = setTimeout(tick, wait);
+}
+const STATES = {queued: "En attente", preparing: "Préparation", reading: "Lecture", thinking: "Réflexion", writing: "Écriture"};
+const ENDS = {stop: "Terminée", length: "Limite atteinte", tool_calls: "Appel d'outil", client_gone: "Interrompue"};
+function setMode(m) {
+  mode = m;
+  const cur = m === "on" && last && last.requests.find(r => !r.end && r.state !== "queued");
+  const [cls, text] = {on: cur ? ["busy", STATES[cur.state] || "Occupé"] : ["on", "Prêt"], off: ["off", "Modèle déchargé"], sleep: ["off", "Suivi en pause"], lost: ["bad", "Serveur injoignable"], wait: ["", "Connexion"]}[m];
+  $("dot").className = "dot " + cls; $("state").textContent = text;
+  $("banner").hidden = !(m === "off" || m === "sleep");
+  $("live").classList.toggle("stale", m !== "on"); $("gpus").classList.toggle("stale", m !== "on");
+  $("banner-text").textContent = m === "sleep" ? "Rien ne s'est passé depuis dix minutes. Le suivi est en pause pour laisser le modèle se décharger tout seul."
+    : "Ce modèle n'est pas en mémoire. Le charger décharge celui qui tourne à sa place.";
+  $("wake").textContent = m === "sleep" ? "Reprendre le suivi" : "Charger le modèle";
+}
+$("wake").onclick = () => { if (mode === "off") { $("state").textContent = "Chargement"; tick(true); } else { active(); tick(); } };
+
+/* ---- console ---- */
+const rate = r => r.out > 1 && writeS(r) > 0 ? r.out / writeS(r) : null;
+const writeS = r => r.write_s || (r.end || r.read_s == null || !last ? 0 : Math.max(0, last.now - r.at - (r.wait || 0) - r.read_s));
+const set = (id, v) => { $(id).textContent = v; };
+function draw(s) {
+  $("model").textContent = s.model; document.title = "Ember · " + s.model;
+  if (view !== "console") return;
+  const cur = s.requests.find(r => !r.end && r.state !== "queued"), run = cur && cur.out > 0, done = s.requests.find(r => r.end && rate(r)), ref = cur && cur.prompt ? cur : s.requests.find(r => r.prompt);
+  const recent = s.series.slice(-3); while (recent.length > 1 && !recent[0]) recent.shift(); // pas les secondes d'avant le premier jeton
+  const now = run ? (recent.length > 1 ? sum(recent.slice(recent.length > 2 ? 0 : 1)) / (recent.length > 2 ? 3 : 1) : rate(cur)) : done ? rate(done) : null;
+  set("w-now", now == null ? "–" : n0(now));
+  set("w-sub", run ? `En cours, ${n0(cur.out)} jetons écrits` : cur ? (STATES[cur.state] || "") + (cur.prompt ? ` de ${n0(cur.prompt)} jetons` : "") : done ? `Moyenne de la dernière réponse (${n0(done.out)} jetons)` : "Aucune réponse pour l'instant");
+  plot(s.series, s.now);
+  const rd = s.requests.find(r => r.read_s != null);
+  if (rd) { const k = rd.prompt - (rd.cached || 0); $("r-val").replaceChildren(n1(rd.read_s), el("small", "", "s")); set("r-sub", `${n0(k)} jetons lus, ${n0(rd.cached || 0)} repris du cache`); }
+  const ac = s.requests.find(r => r.rounds > 0); if (ac) set("a-val", n1(ac.out / ac.rounds));
+  if (ref) { const u = ref.prompt + ref.out, p = Math.min(100, u / s.context * 100); set("c-val", n0(u)); $("c-bar").style.width = p + "%"; set("c-sub", `${n1(p)} % de ${n0(s.context)} jetons`); }
+  set("q-val", s.requests.filter(r => r.state === "queued").length);
+  set("t-val", n0(s.total.out)); set("t-sub", s.total.requests ? `jetons écrits, ${n0(s.total.requests)} demande${s.total.requests > 1 ? "s" : ""}` : "aucune demande");
+  cards(s, cur, ref);
+  $("reqs").replaceChildren(...(s.requests.length ? s.requests.slice(0, 30).map(r => {
+    const tr = el("tr"), v = rate(r), num = x => el("td", "n", x);
+    tr.append(el("td", "", hour(r.at)), el("td", "", r.error ? "Refusée : " + r.error : r.end ? ENDS[r.finish] || "Terminée" : STATES[r.state] || r.state),
+      num(r.prompt ? n0(r.prompt) : "–"), num(r.cached == null ? "–" : n0(r.cached)), num(r.read_s == null ? "–" : n1(r.read_s) + " s"), num(n0(r.out)), num(v ? n0(v) + " j/s" : "–"), num(r.tools || "–"), num(r.images || "–"),
+      el("td", "", {low: "faible", medium: "moyenne", high: "haute", xhigh: "maximale"}[r.effort] || r.effort)); return tr;
+  }) : [(() => { const tr = el("tr"), td = el("td", "", "Aucune demande depuis le démarrage."); td.colSpan = 10; tr.append(td); return tr; })()]));
+}
+/* ---- les cartes en voxels ----
+   Un bloc vaut 32 Mio, rangé par contenu puis par couche. Les tailles viennent du moteur (ligne MEM) ; le reste de la mémoire
+   occupée vient du pilote. La vague suit les couches dans leur ordre réel, mais au ralenti : un passage dure 30 ms en vrai. */
+const VOX = 32 * 2 ** 20, ROWS = 16, KINDS = [["attention", "Attention"], ["mlp", "MLP"], ["drafter", "Brouillon"], ["kv", "Contexte"], ["head", "Sortie"], ["rest", "Pilote et autres"], ["free", "Libre"]];
+const gio = b => b >= 2 ** 30 ? n1(b / 2 ** 30) + " Gio" : n0(b / 2 ** 20) + " Mio", sum = a => a.reduce((x, y) => x + y, 0);
+let voxels = [], frame = 0, energy = 0, busy = false, pass = 0, lastT = 0;
+function cards(s, cur, ref) {
+  const key = s.gpus.map(g => g.name + !!g.memory).join();
+  if ($("gpus").dataset.key !== key) {
+    $("gpus").dataset.key = key;
+    voxels = s.gpus.map(g => {
+      const v = {card: el("div", "card"), title: el("h2"), sub: el("div", "sub"), hover: -1};
+      v.card.append(v.title);
+      if (g.memory) {
+        const box = el("div", "vox"); v.canvas = el("canvas"); v.tip = el("div", "tip"); v.tip.hidden = true; v.legend = el("ul", "legend"); v.canvas.setAttribute("role", "img"); v.canvas.setAttribute("aria-label", "Contenu de la mémoire, détaillé dans la légende");
+        box.append(v.canvas, v.tip); v.card.append(box, v.legend);
+        v.canvas.onpointermove = e => { const r = v.canvas.getBoundingClientRect(); v.hover = pick(v, e.clientX - r.left, e.clientY - r.top); v.px = e.clientX - r.left; v.py = e.clientY - r.top; paintVox(v); };
+        v.canvas.onpointerleave = () => { v.hover = -1; paintVox(v); };
+      } else { v.meter = el("div", "meter"); v.bar = el("i"); v.meter.append(v.bar); v.card.append(v.meter); }
+      v.card.append(v.sub); return v;
+    });
+    $("gpus").replaceChildren(...voxels.map(v => v.card));
+  }
+  $("vox-note").hidden = !s.gpus.some(g => g.memory);
+  busy = !!cur && cur.state !== "preparing";
+  s.gpus.forEach((g, i) => {
+    const v = voxels[i], m = g.memory;
+    v.title.replaceChildren(g.name.replace("NVIDIA GeForce ", ""), el("span", "", `${n1(g.used / 2 ** 30)} sur ${n1(g.total / 2 ** 30)} Gio`));
+    v.sub.textContent = `Calcul ${g.util} %, ${g.temp} °C, ${n0(g.watts)} W`; v.util = g.util / 100;
+    if (!m) { v.bar.style.width = g.used / g.total * 100 + "%"; return; }
+    const size = {attention: sum(m.attention), mlp: sum(m.mlp), drafter: m.drafter, kv: m.kv, head: m.head};
+    size.rest = Math.max(0, g.used - sum(Object.values(size))); size.free = Math.max(0, g.total - g.used);
+    v.legend.replaceChildren(...KINDS.map(([k, name], n) => [k, name, n]).filter(([k]) => size[k] > 2 ** 20).map(([k, name, n]) => { const li = el("li"), sw = el("i"); sw.style.background = `var(--v${(n + 1) % 7})`; li.append(sw, name, el("b", "", gio(size[k]))); return li; }));
+    const cells = [], n = Math.round(g.total / VOX); let k = 0, base = 0;
+    const full = ref ? Math.min(1, (ref.prompt + ref.out) / s.context) : 0;
+    const starts = {}; for (const w of ["attention", "mlp"]) { let c = 0; starts[w] = m[w].map(b => c += b); }
+    for (let c = 0; c < n; c++) {
+      const at = (c + .5) * VOX; while (k < 6 && at >= base + size[KINDS[k][0]]) base += size[KINDS[k++][0]];
+      const kind = KINDS[k][0], inside = at - base, cell = {k, layer: -1, h: 1};
+      if (starts[kind]) cell.layer = Math.max(0, starts[kind].findIndex(e => inside < e));
+      if (kind === "kv") { cell.used = inside < Math.max(VOX, full * size.kv); cell.h = cell.used ? 1 : .75; }
+      if (kind === "free") cell.h = .08;
+      cells.push(cell);
+    }
+    v.cells = cells; v.layers = m.attention.length; v.full = full; paintVox(v);
+  });
+  if (busy && !frame) { lastT = 0; frame = requestAnimationFrame(animate); }
+}
+const calm = matchMedia("(prefers-reduced-motion: reduce)");
+function animate(t) {
+  frame = 0; if (view !== "console" || document.hidden || calm.matches) { energy = 0; return; }
+  if (t - lastT > 30) {
+    const dt = lastT ? Math.min(100, t - lastT) : 0; lastT = t;
+    energy += ((busy && mode === "on" ? 1 : 0) - energy) * Math.min(1, dt / 350); pass = (pass + dt / 2600) % 1;
+    voxels.forEach(v => v.cells && paintVox(v));
+  }
+  if (busy && mode === "on" || energy > .01) frame = requestAnimationFrame(animate); else { energy = 0; voxels.forEach(v => v.cells && paintVox(v)); }
+}
+let paints = null;
+const shade = (hex, f) => { const c = [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16)); return "rgb(" + c.map(x => Math.round(f > 0 ? x + (255 - x) * f : x * (1 + f))).join() + ")"; };
+function palette() { const st = getComputedStyle(document.documentElement); paints = KINDS.map((_, n) => { const h = st.getPropertyValue(`--v${(n + 1) % 7}`).trim(); return [0, .35, -.45].map(lift => [shade(h, .08 + lift), shade(h, -.2 + lift * .8), shade(h, -.4 + lift * .7)]); }); }
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { paints = null; if (last) draw(last); });
+function lift(v, c) { // hauteur en plus au passage de la vague
+  if (!energy || c.k > 2) return 0;
+  const p = pass * 1.12, at = c.k === 2 ? 1.06 : (c.layer + (c.k ? .7 : .2)) / v.layers, d = (p - at) / .035;
+  return energy * 1.5 * Math.exp(-d * d);
+}
+function layout(v) { const cols = Math.ceil(v.cells.length / ROWS), W = v.canvas.clientWidth, s = Math.min(14, W / ((cols + ROWS) * .866)); return {cols, W, s, ax: s * .866, ay: s * .5, ox: (W - (cols + ROWS) * s * .866) / 2 + ROWS * s * .866, oy: s * 2.7, H: (cols + ROWS) * s * .5 + s * 2.8}; }
+const corner = (g, x, y, h) => [g.ox + (x - y) * g.ax, g.oy + (x + y) * g.ay - h * g.s];
+function pick(v, px, py) {
+  const g = layout(v); let hit = -1;
+  v.cells.forEach((c, i) => { const x = Math.floor(i / ROWS), y = i % ROWS, [cx, cy] = corner(g, x, y, c.h), dx = Math.abs(px - cx) / g.ax, top = Math.abs(py - cy - g.ay) / g.ay;
+    if (dx <= 1 && (dx + top <= 1 || py > cy + g.ay && py <= cy + g.ay * (2 - dx) + c.h * g.s) && (hit < 0 || x + y >= Math.floor(hit / ROWS) + hit % ROWS)) hit = i; });
+  return hit;
+}
+function paintVox(v) {
+  const cv = v.canvas; if (!v.cells || !cv.clientWidth) return; if (!paints) palette();
+  const g = layout(v), dpr = devicePixelRatio || 1, w = Math.round(g.W * dpr), h = Math.round(g.H * dpr), c = cv.getContext("2d");
+  if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; cv.style.height = g.H + "px"; }
+  c.setTransform(dpr, 0, 0, dpr, 0, 0); c.clearRect(0, 0, g.W, g.H);
+  const e = .06, face = (color, ...pts) => { c.fillStyle = color; c.beginPath(); pts.forEach((p, i) => i ? c.lineTo(p[0], p[1]) : c.moveTo(p[0], p[1])); c.closePath(); c.fill(); };
+  for (let d = 0; d < g.cols + ROWS - 1; d++) for (let x = Math.max(0, d - ROWS + 1); x <= Math.min(d, g.cols - 1); x++) {
+    const y = d - x, i = x * ROWS + y, cell = v.cells[i]; if (!cell) continue;
+    const up = lift(v, cell), H = cell.h + up, [top, left, right] = paints[cell.k][i === v.hover || up > .45 ? 1 : cell.used === false ? 2 : 0], a = x + e, b = x + 1 - e, m = y + e, n = y + 1 - e;
+    face(left, corner(g, a, n, H), corner(g, b, n, H), corner(g, b, n, 0), corner(g, a, n, 0));
+    face(right, corner(g, b, m, H), corner(g, b, n, H), corner(g, b, n, 0), corner(g, b, m, 0));
+    face(top, corner(g, a, m, H), corner(g, b, m, H), corner(g, b, n, H), corner(g, a, n, H));
+  }
+  const cell = v.cells[v.hover]; v.tip.hidden = !cell; if (!cell) return;
+  v.tip.replaceChildren(el("b", "", KINDS[cell.k][1]), cell.layer >= 0 ? `, couche ${cell.layer + 1} sur ${v.layers}` : cell.used != null ? `, rempli à ${n1(v.full * 100)} %` : "");
+  v.tip.style.left = Math.min(Math.max(0, v.px - v.tip.offsetWidth / 2), g.W - v.tip.offsetWidth) + "px"; v.tip.style.top = Math.max(0, v.py - 42) + "px";
+}
+function addLog(t, line) {
+  const box = $("log"), stick = box.scrollHeight - box.scrollTop - box.clientHeight < 40, d = el("div");
+  d.append(el("time", "", hour(t)), line); box.append(d);
+  while (box.childElementCount > 400) box.firstChild.remove();
+  if (stick) box.scrollTop = box.scrollHeight;
+}
+const SVG = "http://www.w3.org/2000/svg", sv = (t, a) => { const e = document.createElementNS(SVG, t); for (const k in a) e.setAttribute(k, a[k]); return e; };
+let P = null, hover = null;
+function plot(y, now) {
+  const svg = $("plot").querySelector("svg"), W = svg.clientWidth, H = 170, L = 38, B = 20, T = 8; if (!W) return;
+  const top = Math.max(50, ...y), step = [25, 50, 100, 200, 500, 1000].find(s => top / s <= 4) || 2000, max = Math.ceil(top / step) * step;
+  const X = i => L + i / (y.length - 1) * (W - L - 6), Y = v => T + (1 - v / max) * (H - T - B);
+  const o = []; svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  for (let v = 0; v <= max; v += step) { o.push(sv("line", {x1: L, x2: W, y1: Y(v), y2: Y(v), stroke: "var(--line)"})); const t = sv("text", {x: L - 7, y: Y(v) + 4, "text-anchor": "end"}); t.textContent = n0(v); o.push(t); }
+  [[0, "il y a 2 min", "start"], [(y.length - 1) / 2, "1 min", "middle"], [y.length - 1, "maintenant", "end"]].forEach(([i, s, a]) => { const t = sv("text", {x: X(i), y: H - 3, "text-anchor": a}); t.textContent = s; o.push(t); });
+  const d = y.map((v, i) => (i ? "L" : "M") + X(i).toFixed(1) + " " + Y(v).toFixed(1)).join("");
+  o.push(sv("path", {d: d + `L${X(y.length - 1)} ${Y(0)}L${X(0)} ${Y(0)}Z`, fill: "var(--series)", "fill-opacity": .1}), sv("path", {d, fill: "none", stroke: "var(--series)", "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round"}));
+  const e = y.length - 1; if (y[e]) o.push(sv("circle", {cx: X(e), cy: Y(y[e]), r: 4, fill: "var(--series)", stroke: "var(--surface)", "stroke-width": 2}));
+  const cross = sv("g", {}); o.push(cross); svg.replaceChildren(...o); P = {y, now, X, Y, H, B, T, W, L, cross}; tip();
+  if ($("vals").parentElement.open) {
+    const tb = el("table"), h = el("tr"); h.append(el("th", "", "Heure"), el("th", "n", "Jetons/s")); tb.append(h);
+    y.map((v, i) => [i, v]).reverse().filter(p => p[1]).forEach(([i, v]) => { const r = el("tr"); r.append(el("td", "", hour(now - (y.length - i))), el("td", "n", n0(v))); tb.append(r); }); $("vals").replaceChildren(tb.rows.length > 1 ? tb : el("p", "sub", "Rien d'écrit depuis deux minutes."));
+  }
+}
+function tip() {
+  const t = $("plot").querySelector(".tip"); if (!P || hover == null) { t.hidden = true; if (P) P.cross.replaceChildren(); return; }
+  const i = hover, x = P.X(i), v = P.y[i];
+  P.cross.replaceChildren(sv("line", {x1: x, x2: x, y1: P.T, y2: P.H - P.B, stroke: "var(--ink2)"}), sv("circle", {cx: x, cy: P.Y(v), r: 4, fill: "var(--series)", stroke: "var(--surface)", "stroke-width": 2}));
+  t.replaceChildren(el("b", "", n0(v)), " jetons/s, " + hour(P.now - (P.y.length - i))); t.hidden = false;
+  t.style.left = Math.min(Math.max(0, x - t.offsetWidth / 2), P.W - t.offsetWidth) + "px";
+}
+{ const svg = $("plot").querySelector("svg"), clamp = i => Math.max(0, Math.min(P.y.length - 1, i));
+  svg.onpointermove = e => { if (!P) return; hover = clamp(Math.round((e.clientX - svg.getBoundingClientRect().left - P.L) / (P.W - P.L - 6) * (P.y.length - 1))); tip(); };
+  svg.onpointerleave = svg.onblur = () => { hover = null; tip(); };
+  svg.onkeydown = e => { const k = {ArrowLeft: -1, ArrowRight: 1}[e.key]; if (k && P) { e.preventDefault(); hover = clamp((hover ?? P.y.length - 1) + k); tip(); } }; }
+addEventListener("resize", () => last && draw(last));
+
+/* ---- mise en forme ---- tout passe par textContent : une réponse ne peut pas injecter de HTML */
+function inline(p, s) {
+  const re = /(`+)([^]*?[^`])\1(?!`)|\*\*([^]+?)\*\*|(?<![\w*])\*([^\s*](?:[^*\n]*[^\s*])?)\*(?![\w*])|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g;
+  let at = 0, m;
+  while ((m = re.exec(s))) {
+    p.append(s.slice(at, m.index)); at = re.lastIndex;
+    if (m[2] != null) p.append(el("code", "", m[2]));
+    else if (m[3] != null) { const b = el("strong"); inline(b, m[3]); p.append(b); }
+    else if (m[4] != null) { const b = el("em"); inline(b, m[4]); p.append(b); }
+    else { const a = el("a", "", m[5]); a.href = m[6]; a.target = "_blank"; a.rel = "noopener noreferrer"; p.append(a); }
+  }
+  p.append(s.slice(at)); return p;
+}
+function markdown(text) {
+  const out = document.createDocumentFragment(), L = text.split("\n"); let i = 0;
+  const item = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/, cells = r => r.trim().replace(/^\||\|$/g, "").split("|").map(c => c.trim());
+  while (i < L.length) {
+    const l = L[i]; let m;
+    if ((m = l.match(/^\s*(`{3,}|~{3,})\s*([\w+#.-]*)/))) {
+      const body = [], end = m[1]; for (i++; i < L.length && !L[i].trim().startsWith(end); i++) body.push(L[i]); i++;
+      const box = el("div", "code"), pre = el("pre"), b = el("button", "btn", "Copier"); pre.append(el("code", "", body.join("\n"))); b.type = "button"; b.dataset.copy = "1"; box.append(pre, b); out.append(box);
+    } else if ((m = l.match(/^(#{1,6})\s+(.*)$/))) { out.append(inline(el("h" + Math.min(4, m[1].length)), m[2].replace(/\s#+$/, ""))); i++; }
+    else if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(l)) { out.append(el("hr")); i++; }
+    else if (/^\s*>/.test(l)) { const q = []; for (; i < L.length && /^\s*>/.test(L[i]); i++) q.push(L[i].replace(/^\s*>\s?/, "")); const b = el("blockquote"); b.append(markdown(q.join("\n"))); out.append(b); }
+    else if (l.includes("|") && /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/.test(L[i + 1] || "") && L[i + 1].includes("-")) {
+      const t = el("table"), row = (r, k) => { const tr = el("tr"); cells(r).forEach(c => tr.append(inline(el(k), c))); t.append(tr); };
+      row(l, "th"); for (i += 2; i < L.length && L[i].includes("|"); i++) row(L[i], "td"); const w = el("div", "scroll"); w.append(t); out.append(w);
+    } else if ((m = l.match(item))) {
+      const base = m[1].length, ord = /\d/.test(m[2]), list = el(ord ? "ol" : "ul"); if (ord) list.start = parseInt(m[2]);
+      while (i < L.length && (m = L[i].match(item)) && m[1].length <= base + 1 && /\d/.test(m[2]) === ord) {
+        const li = el("li"), sub = []; inline(li, m[3]);
+        for (i++; i < L.length && (/^\s{2,}\S/.test(L[i]) && !((m = L[i].match(item)) && m[1].length <= base + 1) || (!L[i].trim() && /^\s{2,}\S/.test(L[i + 1] || ""))); i++) sub.push(L[i]);
+        if (sub.length) { const k = Math.min(...sub.filter(s => s.trim()).map(s => s.match(/^\s*/)[0].length)); li.append(markdown(sub.map(s => s.slice(k)).join("\n"))); }
+        list.append(li); if (!(L[i] || "").trim() && item.test(L[i + 1] || "")) i++;
+      }
+      out.append(list);
+    } else if (!l.trim()) i++;
+    else { const p = [l]; for (i++; i < L.length && L[i].trim() && !/^\s*(`{3,}|~{3,}|#{1,6}\s|>)/.test(L[i]) && !item.test(L[i]); i++) p.push(L[i]); inline(out.appendChild(el("p")), p.join("\n")); }
+  }
+  return out;
+}
+$("list").onclick = async e => { const b = e.target.closest("[data-copy]"); if (!b) return; const t = b.previousSibling.textContent;
+  try { await navigator.clipboard.writeText(t); } catch { const a = el("textarea"); a.value = t; document.body.append(a); a.select(); document.execCommand("copy"); a.remove(); }
+  b.textContent = "Copié"; setTimeout(() => b.textContent = "Copier", 1500); };
+
+/* ---- discussion ---- */
+let talk = [], pics = [], abort = null;
+const empty = () => { if (!talk.length) $("list").replaceChildren(el("p", "empty", "Pose une question, ou ajoute une image.")); };
+for (const k of ["effort", "system", "temp", "max"]) { const v = store.get(k); if (v != null) $(k).value = v; $(k).onchange = () => store.set(k, $(k).value); }
+$("more").onclick = () => { $("opts").hidden = !$("opts").hidden; $("more").setAttribute("aria-expanded", !$("opts").hidden); };
+$("fresh").onclick = () => { abort?.abort(); talk = []; pics = []; thumbs(); empty(); $("input").focus(); };
+$("attach").onclick = () => $("file").click();
+$("file").onchange = () => { addPics($("file").files); $("file").value = ""; };
+$("input").onpaste = e => { const f = [...e.clipboardData.files].filter(f => f.type.startsWith("image/")); if (f.length) { e.preventDefault(); addPics(f); } };
+$("chat").ondragover = e => e.preventDefault();
+$("chat").ondrop = e => { e.preventDefault(); addPics(e.dataTransfer.files); };
+function addPics(files) { for (const f of files) if (f.type.startsWith("image/")) { const r = new FileReader(); r.onload = () => { pics.push(r.result); thumbs(); }; r.readAsDataURL(f); } }
+function thumbs() { $("thumbs").replaceChildren(...pics.map((u, i) => { const b = el("button"), m = el("img"); b.type = "button"; b.title = "Retirer cette image"; b.setAttribute("aria-label", b.title); m.src = u; m.alt = ""; b.append(m); b.onclick = () => { pics.splice(i, 1); thumbs(); }; return b; })); }
+const grow = () => { const t = $("input"); t.style.height = "auto"; t.style.height = t.scrollHeight + 2 + "px"; };
+$("input").oninput = grow;
+$("input").onkeydown = e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("composer").requestSubmit(); } };
+$("composer").onsubmit = e => { e.preventDefault(); if (abort) { abort.abort(); return; } const t = $("input").value.trim(); if (!t && !pics.length) return; ask(t, pics); };
+
+async function ask(text, images) {
+  if (!talk.length) $("list").replaceChildren();
+  const me = el("div", "msg user"); images.forEach(u => { const i = el("img"); i.src = u; i.alt = "Image envoyée"; me.append(i); }); me.append(text); $("list").append(me);
+  const user = {role: "user", content: images.length ? [...images.map(u => ({type: "image_url", image_url: {url: u}})), ...(text ? [{type: "text", text}] : [])] : text};
+  talk.push(user); pics = []; thumbs(); $("input").value = ""; grow();
+  const box = el("div", "msg"), det = el("details"), sum = el("summary", "", "Réflexion en cours"), th = el("div", "think"), md = el("div", "md"), meta = el("div", "meta", "Envoi"); det.hidden = true; det.append(sum, th); box.append(det, md, meta); $("list").append(box);
+  const pane = $("msgs"); pane.scrollTop = pane.scrollHeight;
+  abort = new AbortController(); $("send").textContent = "Arrêter";
+  let think = "", answer = "", usage = null, finish = null, first = 0, tFirst = 0, err = null, dirty = false; const t0 = performance.now(), mine = talk;
+  const paint = () => { dirty = false; const stick = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 90;
+    if (think) { det.hidden = false; const s = th.scrollHeight - th.scrollTop - th.clientHeight < 40; th.textContent = think; if (s) th.scrollTop = th.scrollHeight; if (answer || finish) sum.textContent = `Réflexion (${n0(think.length)} caractères)`; }
+    md.replaceChildren(markdown(answer)); if (!answer && !finish) meta.textContent = think ? "Il réfléchit" : "Il lit la demande"; else if (!finish) meta.textContent = "Il écrit"; if (stick) pane.scrollTop = pane.scrollHeight; };
+  const soon = () => { if (!dirty) { dirty = true; setTimeout(() => dirty && paint(), 80); } };
+  try {
+    const sys = $("system").value.trim(), body = {model: NAME || "ember", stream: true, stream_options: {include_usage: true}, reasoning_effort: $("effort").value, max_tokens: Math.max(16, parseInt($("max").value) || 16384), temperature: Math.max(0, parseFloat($("temp").value) || 0), messages: [...(sys ? [{role: "system", content: sys}] : []), ...talk]};
+    soon();
+    const r = await fetch("v1/chat/completions", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body), signal: abort.signal});
+    if (!r.ok) { const j = await r.json().catch(() => null); throw new Error(j?.error?.message || j?.error || "HTTP " + r.status); }
+    active(); tick();
+    const rd = r.body.pipeThrough(new TextDecoderStream()).getReader(); let buf = "";
+    for (;;) {
+      const {done, value} = await rd.read(); if (done) break;
+      buf += value; const ev = buf.split("\n"); buf = ev.pop();
+      for (const l of ev) {
+        if (!l.startsWith("data: ") || l === "data: [DONE]") continue;
+        const j = JSON.parse(l.slice(6)), c = j.choices?.[0]; if (j.usage) usage = j.usage; if (!c) continue;
+        if (c.finish_reason) finish = c.finish_reason;
+        const a = c.delta?.reasoning_content, b = c.delta?.content; if (a || b) { first ||= performance.now(); tFirst = performance.now(); }
+        if (a) think += a; if (b) answer += b; soon();
+      }
+    }
+  } catch (e) { err = e.name === "AbortError" ? "stop" : e.message || String(e); }
+  const same = talk === mine; abort = null; $("send").textContent = "Envoyer"; finish ||= "client_gone"; paint();
+  if (err && err !== "stop") { meta.remove(); box.append(el("div", "err", "La demande a échoué : " + err)); if (same && !answer) talk.pop(); }
+  else {
+    const v = usage && first && tFirst > first ? usage.completion_tokens / ((tFirst - first) / 1000) : 0;
+    meta.textContent = [usage && `${n0(usage.completion_tokens)} jetons`, v && `${n0(v)} jetons/s`, first && `début après ${n1((first - t0) / 1000)} s`, finish === "length" ? "coupée : longueur maximale atteinte" : err === "stop" ? "arrêtée" : null].filter(Boolean).join(", ");
+    if (same) { if (answer || think) talk.push({role: "assistant", content: answer, ...(think ? {reasoning_content: think} : {})}); else talk.pop(); }
+  }
+  tick();
+}
+empty(); show(location.hash.slice(1)); tick();
+</script>
+</body>
+</html>
