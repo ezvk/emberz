@@ -140,9 +140,9 @@ struct GlimmerHybridKv {
         vram_bytes = 0;
     }
 
-    // Copy positions [0, n) of all global layers between the cache and one packed host block of n * kFullBytes * 13 bytes
-    void copy_full(void* host_block, int n, bool save, cudaStream_t st) const {
-        for (int l = 0; l < kFullLayers; ++l) {
+    // Copy positions [0, n) of global layers [lo, hi) between the cache and one packed host block of n * kFullBytes * 13 bytes
+    void copy_full(void* host_block, int n, bool save, cudaStream_t st, int lo = 0, int hi = kFullLayers) const {
+        for (int l = lo; l < hi; ++l) {
             const GlFullKv kv = full(l);
             const GlFullKv::Side snap = side(host_block, n, 0, l), cold = side(h_full, max_seq - dev_ctx, dev_ctx, l);
             const int nd = std::min(n, dev_ctx);

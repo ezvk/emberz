@@ -37,6 +37,9 @@ struct GlimmerExl3Model {
     void*  vram_arena       = nullptr;
     size_t vram_arena_bytes = 0;
 
+    void*  front_arena       = nullptr; // layers [0, front_layers) when they live on a second GPU
+    size_t front_arena_bytes = 0;
+
     void*  host_embd_pinned = nullptr;
     void*  d_embd_mapped    = nullptr; // GPU UVA alias to BF16 embed_tokens [202048, 6656]
     size_t host_embd_bytes  = 0;
@@ -49,6 +52,7 @@ struct GlimmerExl3Model {
 
     void free_all() {
         if (vram_arena)         { cudaFree(vram_arena);             vram_arena = nullptr; }
+        if (front_arena)        { cudaFree(front_arena);            front_arena = nullptr; }
         if (host_embd_pinned)   { cudaFreeHost(host_embd_pinned);   host_embd_pinned = nullptr; d_embd_mapped = nullptr; }
         if (host_layers_pinned) { cudaFreeHost(host_layers_pinned); host_layers_pinned = nullptr; d_layers_mapped = nullptr; }
         tensors.clear();
@@ -66,7 +70,8 @@ inline bool is_glimmer_vision_tensor(const std::string& name) {
            name.rfind("model.perception_emb_norm", 0) == 0;
 }
 
-inline bool load_glimmer_exl3_model(const std::string& model_dir, GlimmerExl3Model& out) {
+// Layers [0, front_layers) go to device front_dev, everything else to the current device.
+inline bool load_glimmer_exl3_model(const std::string& model_dir, GlimmerExl3Model& out, int front_layers = 0, int front_dev = 0) {
     using namespace ember::exl3;
     auto t0 = std::chrono::steady_clock::now();
 
@@ -110,7 +115,7 @@ inline bool load_glimmer_exl3_model(const std::string& model_dir, GlimmerExl3Mod
         uint64_t             file_off;
         uint64_t             bytes;
         size_t               dst_off;
-        int                  dst_kind; // 0=host_embd, 1=vram_arena, 2=host_layers_mapped
+        int                  dst_kind; // 0=host_embd, 1=vram_arena, 2=host_layers_mapped, 3=front_arena
         std::string          dtype;
         std::vector<int64_t> shape;
     };
@@ -119,6 +124,7 @@ inline bool load_glimmer_exl3_model(const std::string& model_dir, GlimmerExl3Mod
     size_t vram_cursor   = 0;
     size_t embd_cursor   = 0;
     size_t hlayer_cursor = 0;
+    size_t front_cursor  = 0;
     size_t skipped_vis   = 0;
 
     for (int si = 0; si < (int)shards.size(); ++si) {
@@ -151,6 +157,12 @@ inline bool load_glimmer_exl3_model(const std::string& model_dir, GlimmerExl3Mod
                     continue;
                 }
             }
+            const size_t fp = e.name.find(".layers.");
+            if (fp != std::string::npos && std::atoi(e.name.c_str() + fp + 8) < front_layers) {
+                plan.push_back({si, e.name, e.file_data_base + e.offset_begin, sz, front_cursor, 3, e.dtype, e.shape});
+                front_cursor = align256(front_cursor + sz);
+                continue;
+            }
             plan.push_back({si, e.name, e.file_data_base + e.offset_begin, sz, vram_cursor, 1, e.dtype, e.shape});
             vram_cursor = align256(vram_cursor + sz);
         }
@@ -159,12 +171,27 @@ inline bool load_glimmer_exl3_model(const std::string& model_dir, GlimmerExl3Mod
     out.vram_arena_bytes  = vram_cursor;
     out.host_embd_bytes   = embd_cursor;
     out.host_layers_bytes = hlayer_cursor;
+    out.front_arena_bytes = front_cursor;
+
+    int main_dev = 0;
+    cudaGetDevice(&main_dev);
 
     cudaError_t err = cudaMalloc(&out.vram_arena, out.vram_arena_bytes);
     if (err != cudaSuccess) {
         std::fprintf(stderr, "[GLIMMER-LOADER] cudaMalloc(%.3f GiB) failed: %s\n",
                      out.vram_arena_bytes / (double)(1ULL << 30), cudaGetErrorString(err));
         return false;
+    }
+    if (out.front_arena_bytes > 0) {
+        cudaSetDevice(front_dev);
+        err = cudaMalloc(&out.front_arena, out.front_arena_bytes);
+        cudaSetDevice(main_dev);
+        if (err != cudaSuccess) {
+            std::fprintf(stderr, "[GLIMMER-LOADER] cudaMalloc(%.3f GiB) on device %d failed: %s\n",
+                         out.front_arena_bytes / (double)(1ULL << 30), front_dev, cudaGetErrorString(err));
+            out.free_all();
+            return false;
+        }
     }
     if (out.host_embd_bytes > 0) {
         err = cudaHostAlloc(&out.host_embd_pinned, out.host_embd_bytes, cudaHostAllocMapped);
@@ -213,8 +240,10 @@ inline bool load_glimmer_exl3_model(const std::string& model_dir, GlimmerExl3Mod
     for (const auto& item : plan) {
         auto& f = files[item.shard_idx];
         f.seekg(static_cast<std::streamoff>(item.file_off), std::ios::beg);
-        if (item.dst_kind == 1) {
-            uint8_t* dst_gpu = static_cast<uint8_t*>(out.vram_arena) + item.dst_off;
+        if (item.dst_kind == 1 || item.dst_kind == 3) {
+            const bool front = item.dst_kind == 3;
+            uint8_t* dst_gpu = static_cast<uint8_t*>(front ? out.front_arena : out.vram_arena) + item.dst_off;
+            if (front) cudaSetDevice(front_dev);
             uint64_t rem = item.bytes, off = 0;
             while (rem > 0) {
                 size_t chunk = (rem > kStageBytes) ? kStageBytes : (size_t)rem;
@@ -223,6 +252,7 @@ inline bool load_glimmer_exl3_model(const std::string& model_dir, GlimmerExl3Mod
                 rem -= chunk;
                 off += chunk;
             }
+            if (front) cudaSetDevice(main_dev);
             out.tensors.emplace(item.name, LoadedTensor{dst_gpu, item.bytes, item.dtype, item.shape, true});
         } else if (item.dst_kind == 2) {
             uint8_t* dst_h = static_cast<uint8_t*>(out.host_layers_pinned) + item.dst_off;
@@ -237,6 +267,10 @@ inline bool load_glimmer_exl3_model(const std::string& model_dir, GlimmerExl3Mod
         total_read += item.bytes;
     }
     cudaFreeHost(stage_pinned);
+    if (out.front_arena_bytes > 0) {
+        std::fprintf(stderr, "[GLIMMER-LOADER] Layers 0..%d: %.3f GiB VRAM on device %d\n",
+                     front_layers - 1, out.front_arena_bytes / (double)(1ULL << 30), front_dev);
+    }
 
     auto t1 = std::chrono::steady_clock::now();
     double sec = std::chrono::duration<double>(t1 - t0).count();

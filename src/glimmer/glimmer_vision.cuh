@@ -473,6 +473,18 @@ struct GlimmerVisionEncoder {
         return "";
     }
 
+    // In place, round to nearest even.
+    static void f16_to_bf16(uint16_t* p, size_t n) {
+        for (size_t i = 0; i < n; ++i) {
+            half h;
+            std::memcpy(&h, p + i, 2);
+            const float f = __half2float(h);
+            uint32_t u;
+            std::memcpy(&u, &f, 4);
+            p[i] = (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+        }
+    }
+
     bool ensure_loaded(const std::string& model_dir) {
         if (loaded) return true;
         using namespace ember::exl3;
@@ -502,7 +514,7 @@ struct GlimmerVisionEncoder {
         for (const auto& sp : shard_paths) shards.push_back(parse_safetensors_header(sp));
 
         auto align256 = [](size_t x) -> size_t { return (x + 255ull) & ~255ull; };
-        struct Item { int si; std::string name; uint64_t off, bytes; size_t dst; };
+        struct Item { int si; std::string name; uint64_t off, bytes; size_t dst; bool f16; };
         std::vector<Item> plan;
         size_t cursor = 0;
         for (int si = 0; si < (int)shards.size(); ++si) {
@@ -510,7 +522,9 @@ struct GlimmerVisionEncoder {
                 const auto& e = kv.second;
                 if (e.name.rfind("model.vision_", 0) != 0) continue;
                 const uint64_t sz = e.offset_end - e.offset_begin;
-                plan.push_back({si, e.name, e.file_data_base + e.offset_begin, sz, cursor});
+                // The kernels read biases, norms and embeddings as BF16; some checkpoints store them as F16.
+                const bool exl3_scale = e.name.ends_with(".suh") || e.name.ends_with(".svh");
+                plan.push_back({si, e.name, e.file_data_base + e.offset_begin, sz, cursor, e.dtype == "F16" && !exl3_scale});
                 cursor = align256(cursor + sz);
             }
         }
@@ -539,6 +553,7 @@ struct GlimmerVisionEncoder {
             uint8_t* dd = static_cast<uint8_t*>(d_vis_mapped) + it.dst;
             files[it.si].seekg(static_cast<std::streamoff>(it.off), std::ios::beg);
             files[it.si].read(reinterpret_cast<char*>(hd), static_cast<std::streamsize>(it.bytes));
+            if (it.f16) f16_to_bf16(reinterpret_cast<uint16_t*>(hd), it.bytes / 2);
             h_ptrs[it.name]  = hd;
             d_ptrs[it.name]  = dd;
             t_bytes[it.name] = (size_t)it.bytes;

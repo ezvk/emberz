@@ -22,6 +22,7 @@ import math
 import os
 import re
 import select
+import signal
 import socket
 import socketserver
 import subprocess
@@ -912,6 +913,10 @@ class GlimmerTurnParser:
         return events
 
 
+REASONING_BUDGET = 0  # --reasoning-budget: thinking tokens per reply, 0 = no limit
+REASONING_BUDGET_MESSAGE = "\n\nI have thought about this long enough; time to give my answer."
+
+
 def guarded_glimmer_stream(worker, tok: GlimmerBpeTokenizer, prompt_ids: list[int], max_tokens: int, tools, *samp):
     """Streams tokens from glimmer_worker and recovers from Glimmer's empty-reply thought-channel quirk:
     if the model finishes `to=self` with <|eot|> and emits zero user content & zero tool calls,
@@ -922,12 +927,26 @@ def guarded_glimmer_stream(worker, tok: GlimmerBpeTokenizer, prompt_ids: list[in
     all_ids = list(prompt_ids)
     n_comp = 0
 
-    for tid in worker.generate_stream(all_ids, max_tokens, *samp):
-        all_ids.append(tid)
-        n_comp += 1
-        piece = tok.decode_token(tid, pending)
-        for ev in parser.feed(piece):
-            yield ev, n_comp
+    # With a budget the first run ends when it is used up. Either way the prefix cache carries on from there.
+    limit = min(REASONING_BUDGET or max_tokens, max_tokens)
+    while True:
+        n_run = 0
+        for tid in worker.generate_stream(all_ids, limit, *samp):
+            all_ids.append(tid)
+            n_comp += 1
+            n_run += 1
+            piece = tok.decode_token(tid, pending)
+            for ev in parser.feed(piece):
+                yield ev, n_comp
+        if n_run < limit or n_comp >= max_tokens:
+            break
+        if parser.state == "body" and parser.recipient == "self":
+            print(f"[GLIMMER-GUARD] Reasoning budget of {limit} tokens used up", flush=True)
+            yield ("reasoning", REASONING_BUDGET_MESSAGE), n_comp
+            all_ids.extend(tok.encode_with_specials(REASONING_BUDGET_MESSAGE + "<|eom|><|start|>assistant"))
+            pending.clear()
+            parser.feed("<|eom|>")
+        limit = max_tokens - n_comp
 
     for ev in parser.finish():
         yield ev, n_comp
@@ -1201,7 +1220,12 @@ def main():
     ap.add_argument("--port", type=int, default=19125)
     ap.add_argument("--bind", default="127.0.0.1")
     ap.add_argument("--model-id", default="ember-glimmer-1.5-30b")
+    ap.add_argument("--reasoning-budget", type=int, default=0, help="Thinking tokens per reply before the answer is forced (0 = no limit)")
     args = ap.parse_args()
+    global REASONING_BUDGET
+    REASONING_BUDGET = max(0, args.reasoning_budget)
+    # A plain SIGTERM would leave the worker running, with its VRAM, until the current reply ends.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 
     if _PILImage is None or _np is None:
         print("[GLIMMER-SERVE] Image input is off: pip install pillow numpy", flush=True)
