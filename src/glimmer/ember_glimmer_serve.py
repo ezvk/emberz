@@ -676,7 +676,7 @@ class Monitor:
         with self.lock:
             self.n_req += 1
             rec = {"id": self.n_req, "at": time.time(), "state": "queued", "prompt": 0, "cached": None, "out": 0,
-                   "read_s": None, "write_s": 0.0, "rounds": 0, "finish": None, "error": None, "end": None, **info}
+                   "progress": None, "read_s": None, "write_s": 0.0, "rounds": 0, "finish": None, "error": None, "end": None, **info}
             self.requests.appendleft(rec)
         try:
             yield rec
@@ -983,6 +983,9 @@ class GlimmerWorkerBridge:
                     elif line.startswith("C "):
                         if rec.get("cached") is None:
                             rec["cached"] = int(line[2:])
+                    elif line.startswith("P "):
+                        if rec.get("read_s") is None:
+                            rec["progress"] = [int(line[2:]), time.time() - t_start]
                     elif line.startswith("DONE"):
                         done_seen = True
                         m = re.search(r"rounds=(\d+)", line)

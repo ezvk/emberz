@@ -1533,8 +1533,12 @@ struct GlimmerRunner {
         if (use_df && pi == 0) df.set_min_pos((int)df_warm_start, stream);
 
         // A later prompt may leave this one anywhere: a long prefill saves snapshots on its way
-        size_t next_save = pi + kSaveStep;
+        size_t next_save = pi + kSaveStep, told = pi;
         auto save_shared = [&]() { // false: stop here
+            if (pi - told >= 4 * kWideM) { // "P n": the GPU is done with n prompt tokens. The passes themselves are only queued here.
+                told = pi;
+                cudaLaunchHostFunc(stream, [](void* n) { std::printf("P %zu\n", (size_t)n); std::fflush(stdout); }, (void*)pi);
+            }
             if (pi != shared_at && (pi < next_save || pi + kSaveStep / 2 > bulk_end)) return true;
             save_snapshot(std::vector<int32_t>(prompt.begin(), prompt.begin() + pi), false);
             next_save = pi + kSaveStep;
