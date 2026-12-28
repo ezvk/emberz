@@ -1414,8 +1414,8 @@ struct GlimmerRunner {
 
     void save_snapshot(const std::vector<int32_t>& tokens, bool with_df = true) {
         if (pos <= 0 || tokens.empty()) return;
+        finish();
         PrefixSnapshot& snap = prefixes.slot_for(tokens);
-        each_device([&]() { cudaStreamSynchronize(stream); });
         snap.tokens     = tokens;
         snap.img_hashes = img_hashes_in_prefix(tokens);
         snap.pos        = pos;
@@ -1502,6 +1502,19 @@ struct GlimmerRunner {
         std::fprintf(stderr, "[GLIMMER] prefix: %zu tokens, %zu cached, %zu shared with an earlier prompt\n", prompt.size(), pi, common);
     }
 
+    // Wait before the host reads results. After a fault in a kernel the process cannot use CUDA any more and the results are
+    // stale: exit, and the server fails the request and starts a new worker.
+    void finish() {
+        auto check = [](cudaError_t err) {
+            if (err == cudaSuccess || err == cudaErrorNotReady) return;
+            std::fprintf(stderr, "[GLIMMER] CUDA error: %s\n", cudaGetErrorString(err));
+            std::fflush(stderr);
+            std::_Exit(1);
+        };
+        each_device([&]() { check(cudaStreamSynchronize(stream)); });
+        if (hp.stream) check(cudaStreamQuery(hp.stream));
+    }
+
     // -------------------------------------------------------------------------
     // Stepping, Prefill, Sampling, and DFlash2 Speculative Decoding
     // -------------------------------------------------------------------------
@@ -1509,7 +1522,7 @@ struct GlimmerRunner {
         cudaMemcpyAsync(d_toks, &tok, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
         launch_pass(ex_step1, pos, 1, &tok);
         cudaMemcpyAsync(h_pred_id, d_pred_id, sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
-        cudaStreamSynchronize(stream);
+        finish();
         ++pos;
         return h_pred_id[0];
     }
@@ -1594,7 +1607,7 @@ struct GlimmerRunner {
         cudaMemcpyAsync(h_pred_id, d_pred_id, 2 * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
         // Copy row 1 logits into row 0 so caller always finds final prompt logits at d_logits_m[0]
         cudaMemcpyAsync(d_logits_m, d_logits_m + lm_head_n, (size_t)kVocab * sizeof(float), cudaMemcpyDeviceToDevice, stream);
-        cudaStreamSynchronize(stream);
+        finish();
         pos += 2;
         return h_pred_id[1];
     }
@@ -1733,7 +1746,7 @@ struct GlimmerRunner {
     // Next token after an M = 1 pass
     int32_t choose_next(const GlGenParams& g) {
         queue_choice(1, g);
-        cudaStreamSynchronize(stream);
+        finish();
         if (!g.stochastic()) return h_pred_id[0];
         target_distribution(0, g, false, target);
         return sample(0, g.temp, target);
@@ -1815,7 +1828,7 @@ struct GlimmerRunner {
     int spec_round_df(int32_t tok0, const GlGenParams& g, int step0, int max_rem, int32_t* out_acc, int32_t& out_bonus) {
         const int p0 = pos;
         if (!round_queued || queued_tok != tok0 || queued_pos != p0) queue_round(tok0, p0, g);
-        cudaStreamSynchronize(stream);
+        finish();
         round_queued = false;
 
         const int W = kVerWidths[width_index()];

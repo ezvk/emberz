@@ -1009,6 +1009,8 @@ class GlimmerWorkerBridge:
                         if line.strip().startswith("DONE"):
                             break
             if not done_seen:
+                self.proc.kill()
+                self.proc.wait()  # the next worker needs its VRAM
                 raise RuntimeError("glimmer_worker stopped in the middle of a reply")
 
 
@@ -1367,6 +1369,11 @@ def make_handler(tok: GlimmerBpeTokenizer, worker: GlimmerWorkerBridge, model_id
                         self.wfile.flush()
                     except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
                         rec["finish"] = "client_gone"
+                    except RuntimeError as e:
+                        rec["finish"], rec["error"] = "error", str(e)
+                        err = {"error": {"message": str(e), "type": "server_error"}}
+                        self._write_sse_chunk(f"data: {json.dumps(err)}\n\ndata: [DONE]\n\n")
+                        self.wfile.write(b"0\r\n\r\n")
                 else:
                     content_parts, think_parts, tool_calls = [], [], []
                     n_comp = 0
@@ -1389,7 +1396,7 @@ def make_handler(tok: GlimmerBpeTokenizer, worker: GlimmerWorkerBridge, model_id
                                     "function": payload,
                                 })
                     except RuntimeError as e:
-                        rec["error"] = str(e)
+                        rec["finish"], rec["error"] = "error", str(e)
                         self._send_json(500, {"error": {"message": str(e), "type": "server_error"}})
                         return
 

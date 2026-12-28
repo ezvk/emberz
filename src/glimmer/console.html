@@ -273,7 +273,7 @@ function draw(s) {
   cards(s, cur, ref);
   $("reqs").replaceChildren(...(s.requests.length ? s.requests.slice(0, 30).map(r => {
     const tr = el("tr"), v = rate(r), num = x => el("td", "n", x);
-    tr.append(el("td", "", hour(r.at)), el("td", "", r.error ? "Refusée : " + r.error : r.end ? ENDS[r.finish] || "Terminée" : STATES[r.state] || r.state),
+    tr.append(el("td", "", hour(r.at)), el("td", "", r.error ? (r.finish === "error" ? "Échec : " : "Refusée : ") + r.error : r.end ? ENDS[r.finish] || "Terminée" : STATES[r.state] || r.state),
       num(r.prompt ? n0(r.prompt) : "–"), num(r.cached == null ? "–" : n0(r.cached)), num(r.read_s == null ? (reading(r) ? n0(reading(r).part * 100) + " %" : "–") : n1(r.read_s) + " s" + (readRate(r) ? `, ${n0(readRate(r))} j/s` : "")), num(n0(r.out)), num(v ? n0(v) + " j/s" : "–"), num(r.tools || "–"), num(r.images || "–"),
       el("td", "", {low: "faible", medium: "moyenne", high: "haute", xhigh: "maximale"}[r.effort] || r.effort)); return tr;
   }) : [(() => { const tr = el("tr"), td = el("td", "", "Aucune demande depuis le démarrage."); td.colSpan = 10; tr.append(td); return tr; })()]));
