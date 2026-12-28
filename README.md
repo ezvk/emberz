@@ -83,3 +83,7 @@ Tested on NixOS with the two cards above, and nothing else. The Windows build ha
 ## Credits
 
 The engine, its kernels and its speed are [Kryzern's work](https://github.com/Kryzern/ember-engine). Models quantized by [Honkware](https://huggingface.co/Honkware) and Kryzern. The Linux build script comes from [Doomertapes' port](https://github.com/vrgamesandarchive/ember-engine). The changes in this fork were written with Claude Code.
+
+## License
+
+MIT, like Ember: see [LICENSE](LICENSE), copyright (c) 2026 Kryzern. The changes in this fork are under the same license.
